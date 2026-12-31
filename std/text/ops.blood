@@ -257,8 +257,11 @@ pub fn std.text.trim_matches(s: str, cut: str) -> str {
     trim_matches_end_utf8(s, cut, lo)
 }
 
-/// Minimum delimiters per full 4 KiB chunk before `splitn_byte_reserve` keeps pre-scanning.
-priv const SPLITN_MIN_CHUNK_HITS: u64 = 8u64
+/// Minimum delimiters per full 4 KiB chunk (at most 32 B/field) to keep pre-scanning `tail`.
+priv const SPLITN_MIN_CHUNK_HITS: u64 = 128u64
+
+/// Maximum byte offset past the 8th delimiter (8 * 32 B/field) before `splitn` probes `tail`.
+priv const SPLITN_MAX_PREFIX_BYTES: u64 = 256u64
 
 /// Verified delimiter-free leading prefix of `tail` and tightened delimiter `limit` for `splitn`.
 @derive(Copy)
@@ -267,10 +270,11 @@ priv struct SplitnTailScan {
     priv limit: u64,
 }
 
-/// Reserves `parts` once after `splitn` pushes its 8th single-byte-separated field, scanning
-/// `tail` in 4 KiB chunks when `tail.len >= 256` and stopping early on a sparse chunk or once
-/// `n - 9` delimiters are seen. Returns any verified `b`-free leading prefix and tightens `limit`
-/// to `8 + hits` when the entire tail was scanned.
+/// Reserves `parts` once after `splitn` pushes its 8th single-byte-separated field within
+/// `SPLITN_MAX_PREFIX_BYTES`, scanning `tail` in 4 KiB chunks when `tail.len >= 256` and stopping
+/// early on a chunk with fewer than `SPLITN_MIN_CHUNK_HITS` delimiters or once `n - 9` are seen.
+/// Returns any verified `b`-free leading prefix and tightens `limit` to `8 + hits` when the entire
+/// tail was scanned.
 @inline(never)
 priv fn splitn_byte_reserve(mut parts: Vec<str>, tail: [u8], b: u8, n: u64) -> SplitnTailScan
     requires n > 16u64
@@ -347,7 +351,7 @@ pub fn std.text.splitn(s: str, sep: str, n: u64) -> Vec<str> {
             }
             at = next
             scan_from = next
-            if count == 8u64 && n > 16u64 && next < total {
+            if count == 8u64 && n > 16u64 && next <= SPLITN_MAX_PREFIX_BYTES && next < total {
                 let scan: SplitnTailScan = splitn_byte_reserve(mut parts, hay[next..total], b, n)
                 scan_from = next + scan.skip
                 if scan_from == total {
