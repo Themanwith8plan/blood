@@ -962,12 +962,13 @@ assert.equal(clampTimeoutMs(undefined), 0)
 assert.equal(clampTimeoutMs(null), 0)
 assert.equal(clampTimeoutMs('10'), 0)
 
-function writePlacement(buffer, ptr, { slotId, visible = true, overlay = false, rect = [10, 20, 100, 50] }) {
+function writePlacement(buffer, ptr, { slotId, visible = true, overlay = false, rect = [10, 20, 100, 50], clip = [0, 0, 0, 0] }) {
   const dv = new DataView(buffer, ptr, STRIDE.surface)
   new Uint8Array(buffer, ptr, STRIDE.surface).fill(0)
   dv.setUint32(SURFACE.slotId, slotId, true)
   dv.setUint32(SURFACE.flags, (visible ? SURFACE_VISIBLE : 0) | (overlay ? SURFACE_OVERLAY : 0), true)
   ;['x', 'y', 'w', 'h'].forEach((k, i) => dv.setFloat32(SURFACE[k], rect[i], true))
+  ;['clipX', 'clipY', 'clipW', 'clipH'].forEach((k, i) => dv.setFloat32(SURFACE[k], clip[i], true))
 }
 
 // Mirrors `read_video_v1`: returns the needed size and writes nothing when `cap` is short.
@@ -1798,6 +1799,86 @@ await withGpuTextureUsage(async () => {
       assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'access'])
       winObj.emit('pagehide', { persisted: false })
       assert.equal(last.disposed, 1)
+    }, media)
+  }
+
+  // A scrolling clip moves and crops the box around one player, and scrolling out only hides it.
+  {
+    const media = makeMedia(), { state } = media
+    await runHostScenario(ABI_VERSION, async ({ doc, surface }) => {
+      const videos = () => surface.querySelectorAll('video').length
+      const [player] = state.players
+      const box = player.element.parentNode, wrapper = box.parentNode
+      const px = (node, ...keys) => keys.map(k => parseFloat(node.style[k]))
+      const clip = [0, 30, 200, 40]
+      for (const [y, top, height] of [[20, 30, 40], [45, 45, 25], [0, 30, 20], [-19.5, 30, 0.5]]) {
+        state.places = [{ slotId: 7, rect: [10, y, 100, 50], clip }]
+        redraw(surface)
+        assert.deepEqual(px(wrapper, 'left', 'top', 'width', 'height'), [10, top, 100, height])
+        // The full box keeps its size and lands on the slot rect, so the picture never rescales.
+        assert.deepEqual(px(box, 'width', 'height'), [100, 50])
+        assert.equal(px(wrapper, 'top')[0] + px(box, 'top')[0], y)
+        assert.equal(wrapper.style.overflow, 'hidden')
+        assert.equal(wrapper.style.display, '')
+      }
+      for (const y of [-20, 70]) {
+        state.places = [{ slotId: 7, rect: [10, y, 100, 50], clip }]
+        redraw(surface)
+        assert.equal(wrapper.style.display, 'none')
+      }
+      state.places = [{ slotId: 7, clip }]
+      redraw(surface)
+      assert.equal(wrapper.style.display, '')
+      assert.equal(videos(), 1)
+      assert.equal(state.players.length, 1)
+      assert.equal(player.disposed, 0)
+      assert.deepEqual(player.commands, [])
+
+      // A dialog makes the base and media layers inert and takes the one focus. The player keeps
+      // its place, its commands and its events; closing hands focus back.
+      const access = doc.getElementById('access'), accessOverlay = doc.getElementById('access-overlay')
+      const layer = doc.getElementById('media')
+      const [field] = access.children
+      field.focus()
+      state.flags = FLAG_MODAL
+      Object.assign(state.record, { serial: 1, opcode: 2 })
+      redraw(surface)
+      assert.deepEqual([layer.inert, access.inert, !!accessOverlay.inert], [true, true, false])
+      assert.ok(accessOverlay.contains(doc.activeElement))
+      assert.equal(wrapper.style.display, '')
+      assert.deepEqual(player.commands, [[2, 0, 1]])
+      player.emit(5, 250, 0)
+      await flush()
+      assert.deepEqual(state.events, [[7, 1, 5, 250, 0]])
+      state.flags = 0
+      redraw(surface)
+      assert.deepEqual([layer.inert, access.inert], [false, false])
+      assert.equal(doc.activeElement, field)
+      assert.equal(player.element.focusCalls, 0)
+      assert.equal(player.disposed, 0)
+
+      // Leaving the view removes the only video. Neither a queued nor a late event reaches Blood,
+      // and coming back under a new generation mounts exactly one.
+      state.events.length = 0
+      player.emit(5, 500, 0)
+      state.places = []
+      state.record.generation = 2
+      redraw(surface)
+      player.emit(5, 750, 0)
+      await flush()
+      assert.equal(videos(), 0)
+      assert.equal(player.disposed, 1)
+      assert.equal(player.element.isConnected, false)
+      assert.deepEqual(state.events, [])
+      Object.assign(state.record, { generation: 3, serial: 0, opcode: 0 })
+      state.places = [{ slotId: 7 }]
+      redraw(surface)
+      assert.equal(videos(), 1)
+      player.emit(5, 1000, 0)
+      state.players[1].emit(5, 0, 0)
+      await flush()
+      assert.deepEqual(state.events, [[7, 3, 5, 0, 0]])
+      assert.deepEqual(state.players[1].commands, [])
     }, media)
   }
 
