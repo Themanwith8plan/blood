@@ -361,3 +361,130 @@ test "splitn matches split and reserves single-byte tail once past 8 fields" {
     assert got_sp.cap() == expected_str_cap(16u64)
     assert got_sp == sparse11.split(",")
 }
+
+test "splitn tail scan skips empty prefix, bails on sparse chunks, and tightens done limit" {
+    let ns: [u64; 2] = [100u64, 1_000_000u64]
+
+    let tail_lens: [u64; 5] = [255u64, 256u64, 4096u64, 4097u64, 12288u64]
+    for i in 0u64..tail_lens.len {
+        let tl: u64 = tail_lens[i]
+        let miss: str = "a,".repeat(8u64)
+        miss.push("x".repeat(tl))
+        let end_sep: str = "a,".repeat(8u64)
+        end_sep.push("x".repeat(tl - 1u64))
+        end_sep.push(",")
+        for j in 0u64..ns.len {
+            let n: u64 = ns[j]
+            let gm: Vec<str> = miss.splitn(",", n)
+            assert gm.len() == 9u64
+            assert gm[8].len == tl
+            assert gm.cap() == expected_str_cap(16u64)
+            assert_splitn_matches(miss, ",", n)
+
+            let ge: Vec<str> = end_sep.splitn(",", n)
+            assert ge.len() == 10u64
+            assert ge[8].len == tl - 1u64
+            assert ge[9] == ""
+            assert_splitn_matches(end_sep, ",", n)
+        }
+    }
+
+    let nine_4k: str = "a,".repeat(9u64)
+    nine_4k.push("x".repeat(4094u64))
+    let nine_12k: str = "a,".repeat(9u64)
+    nine_12k.push("x".repeat(12288u64))
+
+    let sparse_done: str = "a,".repeat(8u64)
+    sparse_done.push("p,q,")
+    sparse_done.push("x".repeat(4092u64))
+
+    let sparse_bail: str = "a,".repeat(8u64)
+    sparse_bail.push("p,q,")
+    sparse_bail.push("x".repeat(9000u64))
+
+    let sparse_bail_hit: str = "a,".repeat(8u64)
+    sparse_bail_hit.push("p,q,")
+    sparse_bail_hit.push("x".repeat(5000u64))
+    sparse_bail_hit.push(",tail")
+
+    let dense_gap_done: str = "a,".repeat(8u64)
+    dense_gap_done.push("b,".repeat(10u64))
+    dense_gap_done.push("x".repeat(4076u64))
+    dense_gap_done.push("y".repeat(4096u64))
+
+    let dense_gap: str = dense_gap_done.clone()
+    dense_gap.push("z".repeat(100u64))
+    dense_gap.push(",last")
+
+    let utf8_skip: str = "a,".repeat(8u64)
+    utf8_skip.push("東".repeat(1500u64))
+    utf8_skip.push(",é😀")
+
+    let utf8_skip_miss: str = "a,".repeat(8u64)
+    utf8_skip_miss.push("東".repeat(1500u64))
+
+    let utf8_skip_exact: str = "a,".repeat(8u64)
+    utf8_skip_exact.push("é".repeat(2048u64))
+
+    let offsets: [u64; 3] = [4096u64, 4097u64, 8192u64]
+    for i in 0u64..offsets.len {
+        let off: u64 = offsets[i]
+        let s: str = "a,".repeat(8u64)
+        s.push("x".repeat(off))
+        s.push(",end")
+        for j in 0u64..ns.len {
+            let n: u64 = ns[j]
+            let got: Vec<str> = s.splitn(",", n)
+            assert got.len() == 10u64
+            assert got[8].len == off
+            assert got[9] == "end"
+            assert_splitn_matches(s, ",", n)
+        }
+    }
+
+    for j in 0u64..ns.len {
+        let n: u64 = ns[j]
+        assert_splitn_matches(nine_4k, ",", n)
+        assert_splitn_matches(nine_12k, ",", n)
+        assert_splitn_matches(sparse_done, ",", n)
+        assert_splitn_matches(sparse_bail, ",", n)
+        assert_splitn_matches(sparse_bail_hit, ",", n)
+
+        let gd: Vec<str> = dense_gap_done.splitn(",", n)
+        assert gd.len() == 19u64
+        assert gd.cap() == expected_str_cap(19u64)
+        assert_splitn_matches(dense_gap_done, ",", n)
+
+        let gg: Vec<str> = dense_gap.splitn(",", n)
+        assert gg.len() == 20u64
+        assert gg[18].len == 8272u64
+        assert gg[19] == "last"
+        assert_splitn_matches(dense_gap, ",", n)
+
+        let gu: Vec<str> = utf8_skip.splitn(",", n)
+        assert gu.len() == 10u64
+        assert gu[8].len == 4500u64
+        assert gu[9] == "é😀"
+        assert_splitn_matches(utf8_skip, ",", n)
+        assert_splitn_matches(utf8_skip_miss, ",", n)
+        assert_splitn_matches(utf8_skip_exact, ",", n)
+    }
+
+    let exact_want: str = "a,".repeat(8u64)
+    exact_want.push("b,".repeat(8u64))
+    exact_want.push("x".repeat(300u64))
+    let gw: Vec<str> = exact_want.splitn(",", 17u64)
+    assert gw.len() == 17u64
+    assert gw.cap() == expected_str_cap(17u64)
+    assert_splitn_matches(exact_want, ",", 17u64)
+
+    let more_after_want: str = "a,".repeat(8u64)
+    more_after_want.push("b,".repeat(8u64))
+    more_after_want.push("x".repeat(4080u64))
+    more_after_want.push("c,d,e")
+    let gm_want: Vec<str> = more_after_want.splitn(",", 17u64)
+    assert gm_want.len() == 17u64
+    assert gm_want.cap() == expected_str_cap(17u64)
+    assert_splitn_matches(more_after_want, ",", 17u64)
+    assert_splitn_matches(more_after_want, ",", 100u64)
+}
