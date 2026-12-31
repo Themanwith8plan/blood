@@ -903,7 +903,10 @@ export function semantics(
   return sync
 }
 
+// `opts.slots` opts in to DOM media on `View.surface` slots; see `createPortals` in `portals.js`,
+// which only such pages need to serve.
 export async function start(opts = {}) {
+  const createPortals = opts?.slots?.length ? (await import('./portals.js')).createPortals : null
   const surface = el('surface'), access = el('access'), back = el('back'), labelsEl = el('labels')
   const missing = [
     ['#surface', surface],
@@ -962,7 +965,7 @@ export async function start(opts = {}) {
   const [kind, draw] = renRes.value
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
-  let detachWindowPointer = null, observer = null, sync = null, tornDown = false
+  let detachWindowPointer = null, observer = null, sync = null, portals = null, tornDown = false
   let lastInputWasPointer = false, bloodPointerMode = false
   let blurredSinceInput = false, syncKeyModeOnFocus = false
   let lastFrame = null, lastStepNow = 0
@@ -1041,6 +1044,7 @@ export async function start(opts = {}) {
     releasePointer()
     observer?.disconnect()
     clearSchedule()
+    try { portals?.destroy() } catch (err) { console.error(err) }
     sync?.destroy()
     while (cleanups.length) cleanups.pop()()
     destroyRenderer()
@@ -1094,6 +1098,12 @@ export async function start(opts = {}) {
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
       paint(frame)
+      if (portals) {
+        // Before `sync`, whose focus callbacks can start a nested send with a newer frame.
+        portals.reconcile(frame, width, height)
+        if (tornDown || ui.dead) return null
+        if (sendSeq !== mySeq) return lastFrame
+      }
       sync(frame, type === ev.down)
     } catch (err) {
       failRuntime(err, serial === 0)
@@ -1216,6 +1226,26 @@ export async function start(opts = {}) {
         return false
       }
     }, () => lastInputWasPointer, resolveFocusMode)
+    if (createPortals) {
+      if (!ui.hasVideo) throw Error('Media slots need the read_video_v1 and video_event_v1 exports')
+      portals = createPortals({
+        surface,
+        access,
+        slots: opts.slots,
+        dispatch(...event) {
+          if (tornDown || ui.dead) return
+          lastFrame = null
+          lastInterleaved = false
+          try {
+            ui.videoEvent(...event)
+          } catch (err) {
+            failRuntime(err)
+            return
+          }
+          send()
+        },
+      })
+    }
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
     const onPointerUp = e => {
@@ -1407,6 +1437,8 @@ function fail(err) {
   }
 }
 
-if (typeof document !== 'undefined' && document.getElementById('surface')) {
+// A page that passes options sets `data-start="manual"` on `#surface` and calls `start` itself.
+const autoSurface = typeof document !== 'undefined' ? document.getElementById('surface') : null
+if (autoSurface && autoSurface.dataset.start !== 'manual') {
   start().catch(fail)
 }

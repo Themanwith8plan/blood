@@ -12,6 +12,7 @@ import { openWindow } from './window.js'
 import { decodeHalf, drawQuads2d, hasOverlayQuads, isSuppressedQuad, labels, readRuns, partitionQuads, renderer } from './render.js'
 import { decodeTrap, formatTrap } from './trap.js'
 import { bindEditor } from './editor.js'
+import { clipSlot } from './portals.js'
 import { MAX_TIMEOUT_MS, clampTimeoutMs, ensureOverlayCanvases, ensureHostStyle, ensureLiveRegions, createAnnouncer, semantics, start } from './host.js'
 
 function makeFakeWasm(overrides = {}) {
@@ -961,6 +962,127 @@ assert.equal(clampTimeoutMs(undefined), 0)
 assert.equal(clampTimeoutMs(null), 0)
 assert.equal(clampTimeoutMs('10'), 0)
 
+function writePlacement(buffer, ptr, { slotId, visible = true, overlay = false, rect = [10, 20, 100, 50] }) {
+  const dv = new DataView(buffer, ptr, STRIDE.surface)
+  new Uint8Array(buffer, ptr, STRIDE.surface).fill(0)
+  dv.setUint32(SURFACE.slotId, slotId, true)
+  dv.setUint32(SURFACE.flags, (visible ? SURFACE_VISIBLE : 0) | (overlay ? SURFACE_OVERLAY : 0), true)
+  ;['x', 'y', 'w', 'h'].forEach((k, i) => dv.setFloat32(SURFACE[k], rect[i], true))
+}
+
+// Mirrors `read_video_v1`: returns the needed size and writes nothing when `cap` is short.
+function writeVideo(buffer, ptr, cap, record) {
+  if (!record) return 0
+  const source = new TextEncoder().encode(record.source), track = new TextEncoder().encode(record.track)
+  const need = 32 + source.length + track.length
+  if (need > cap) return need
+  const dv = new DataView(buffer, ptr, 32)
+  const { slot, generation, serial, mode = 0, opcode, argument } = record
+  ;[slot, generation, serial, mode, opcode, argument, source.length + (record.skew ?? 0), track.length]
+    .forEach((v, i) => dv.setUint32(i * 4, v, true))
+  new Uint8Array(buffer, ptr + 32).set(source)
+  new Uint8Array(buffer, ptr + 32 + source.length).set(track)
+  return need
+}
+
+// 13b. Optional video exports: absence, copying, growth, rejection, events, and traps.
+{
+  const base = { slot: 7, generation: 1, serial: 2, opcode: 3, argument: 1500, source: '/ä.mp4', track: '/a.vtt' }
+  const open = async (overrides, fn) => {
+    const fake = makeFakeWasm(overrides)
+    await withMockWasm(fake.exports, async () => fn(await openWindow(new Uint8Array(0), 100, 100, true), fake))
+  }
+
+  // Neither export, or only one of the pair: no video and no scratch allocation.
+  for (const overrides of [{}, { read_video_v1: () => 32 }, { video_event_v1: () => 1 }]) {
+    await open(overrides, (win, fake) => {
+      assert.equal(win.hasVideo, false)
+      assert.equal(win.step(1).video, null)
+      assert.equal(win.videoEvent(7, 1, 1), false)
+      assert.equal(fake.calls.allocs.length, 1)
+      win.close()
+    })
+  }
+
+  let record = base, memory = null, reads = 0, sent = []
+  const video = {
+    read_video_v1(_h, ptr, cap) { reads++; return writeVideo(memory.buffer, ptr, cap, record) },
+    video_event_v1(...args) { sent.push(args); return 1 },
+  }
+  await open(video, (win, fake) => {
+    memory = fake.memory
+    // Growing memory for the video plane must not detach views the frame returns.
+    fake.headerState.quads = 1
+    const alloc = fake.exports.blood_alloc
+    fake.exports.blood_alloc = len => { memory.grow(1); return alloc(len) }
+    const frame = win.step(1)
+    assert.deepEqual(frame.video, { ...base, mode: 0 })
+    assert.equal(frame.quads.byteLength, STRIDE.quad)
+    assert.equal(frame.quads.buffer, memory.buffer)
+    // A record longer than the scratch plane is measured, then read once more.
+    record = { ...base, source: `/${'x'.repeat(5000)}` }
+    reads = 0
+    assert.equal(win.step(2).video.source.length, 5001)
+    assert.equal(reads, 2)
+    assert.equal(frame.video.source, base.source)
+    record = null
+    assert.equal(win.step(3).video, null)
+    fake.headerState.flags = FLAG_QUIT
+    record = base
+    assert.equal(win.step(4).video, null)
+    fake.headerState.flags = 0
+
+    // Malformed records throw without retiring the instance.
+    for (const [bad, message] of [
+      [{ source: `/${'x'.repeat(16 * 1024)}` }, /exceeds 16384/],
+      [{ source: '' }, /record range/],
+      [{ skew: 1 }, /record range/],
+      [{ mode: 2 }, /Unknown video mode 2/],
+      [{ opcode: 7 }, /Unknown video opcode 7/],
+      [{ opcode: 4, argument: 1001 }, /Invalid video argument 1001/],
+      [{ opcode: 6, argument: 2 }, /Invalid video argument 2/],
+    ]) {
+      record = { ...base, ...bad }
+      assert.throws(() => win.step(5), message)
+      assert.equal(win.dead, false)
+    }
+    record = base
+
+    assert.equal(win.videoEvent(7, 1, 5, 1500, 0), true)
+    assert.deepEqual(sent, [[1n, 7, 1, 5, 1500, 0]])
+    for (const bad of [-1, 1.5, NaN, 2 ** 32]) assert.equal(win.videoEvent(7, 1, 5, bad), false)
+    assert.equal(sent.length, 1)
+
+    const allocs = fake.calls.allocs.length
+    fake.calls.frees.length = 0
+    win.close()
+    assert.ok(allocs >= 4)
+    assert.equal(fake.calls.frees.length, 3, 'header, quads, and video planes are freed')
+  })
+
+  for (const name of ['read_video_v1', 'video_event_v1']) {
+    record = null
+    await open({ ...video, [name]() { throw new RangeError('stack') } }, win => {
+      assert.throws(() => (name === 'read_video_v1' ? win.step(1) : win.videoEvent(7, 1, 1)), RangeError)
+      assert.equal(win.dead, true)
+      assert.throws(() => win.videoEvent(7, 1, 1), /must be reopened/)
+    })
+  }
+}
+
+// 13c. Slot clipping: full-rect offsets survive partial clips, and only all zeros means unclipped.
+{
+  const none = [0, 0, 0, 0]
+  assert.deepEqual(clipSlot([10.5, 20, 100, 50], none, 200, 120), { left: 10.5, top: 20, width: 100, height: 50, dx: 0, dy: 0 })
+  assert.deepEqual(clipSlot([-30, 100, 100, 50], none, 200, 120), { left: 0, top: 100, width: 70, height: 20, dx: -30, dy: 0 })
+  assert.deepEqual(clipSlot([10, 10, 100, 100], [40, 30, 50, 20], 200, 120), { left: 40, top: 30, width: 50, height: 20, dx: -30, dy: -20 })
+  for (const [rect, clip] of [
+    [[10, 10, 0, 50], none], [[10, 10, 50, -1], none], [[NaN, 10, 50, 50], none], [[10, 10, Infinity, 50], none],
+    [[300, 10, 50, 50], none], [[10, 10, 50, 50], [-1, -1, 0, 0]], [[10, 10, 50, 50], [80, 10, 50, 50]],
+    [[10, 10, 50, 50], [NaN, 0, 1, 1]],
+  ]) assert.equal(clipSlot(rect, clip, 200, 120), null)
+}
+
 function makeMockDom({ moveBefore = false, getContext = null } = {}) {
   const byId = new Map()
   const doc = {
@@ -1387,7 +1509,7 @@ await withGpuTextureUsage(async () => {
 
 // 16. host.js start() mounts base/overlay controls from wasm and tears down on pagehide or first-step failure.
 {
-  const runHostScenario = async (abiVersion, fn) => {
+  const runHostScenario = async (abiVersion, fn, { opts, exports, rejects } = {}) => {
     const { doc, root, makeEl } = makeMockDom()
     const surface = makeEl('div', 'surface')
     const back = makeEl('canvas', 'back')
@@ -1424,6 +1546,7 @@ await withGpuTextureUsage(async () => {
         return 2
       },
     })
+    if (exports) Object.assign(fake.exports, exports(fake))
     const orig = {
       doc: globalThis.document,
       win: globalThis.window,
@@ -1443,8 +1566,12 @@ await withGpuTextureUsage(async () => {
     Object.defineProperty(globalThis.navigator, 'gpu', { configurable: true, value: undefined })
     try {
       await withMockWasm(fake.exports, async () => {
-        const stop = await start()
-        assert.equal(typeof stop, 'function')
+        let stop = null
+        if (rejects) await assert.rejects(() => start(opts), rejects)
+        else {
+          stop = await start(opts)
+          assert.equal(typeof stop, 'function')
+        }
         await fn({ doc, surface, access, winObj, stop, getClosed: () => closed, getDisconnected: () => disconnected })
       })
     } finally {
@@ -1506,6 +1633,202 @@ await withGpuTextureUsage(async () => {
     assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'access'])
     assert.match(doc.getElementById('error').textContent, /Unsupported ui_web ABI version 1/)
   })
+
+  // 16b. Media slots: `start({ slots })` binds DOM players to `View.surface` placements.
+  const flush = async () => { for (let i = 0; i < 4; i++) await Promise.resolve() }
+  const makeMedia = () => {
+    const state = {
+      record: { slot: 7, generation: 1, serial: 0, opcode: 0, argument: 0, source: '/a.mp4', track: '' },
+      places: [{ slotId: 7 }], flags: 0, trap: null, inExport: 0, events: [], log: [], players: [], onCreate: null,
+    }
+    const guarded = fn => (...args) => {
+      assert.equal(state.inExport, 0, 'exports must never nest')
+      state.inExport++
+      try { return fn(...args) } finally { state.inExport-- }
+    }
+    const exports = fake => ({
+      step_surface: guarded((_h, _n, _k, _m, _a, _b, headerPtr) => {
+        if (state.trap) throw state.trap
+        state.log.push('step')
+        new Uint8Array(fake.memory.buffer, headerPtr, 128).fill(0)
+        const dv = new DataView(fake.memory.buffer, headerPtr, 128)
+        dv.setUint32(HEADER.abi, ABI_VERSION, true)
+        dv.setUint32(HEADER.flags, state.flags, true)
+        dv.setUint32(HEADER.controls, 2, true)
+        dv.setUint32(HEADER.surfaces, state.places.length, true)
+        return 1
+      }),
+      read_surface_surfaces(_h, ptr) {
+        state.places.forEach((p, i) => writePlacement(fake.memory.buffer, ptr + i * STRIDE.surface, p))
+        return state.places.length
+      },
+      read_video_v1: guarded((_h, ptr, cap) => writeVideo(fake.memory.buffer, ptr, cap, state.record)),
+      video_event_v1: guarded((_h, ...words) => {
+        state.log.push('event')
+        state.events.push(words)
+        return 1
+      }),
+    })
+    const create = ({ surface, record, emit }) => {
+      const element = document.createElement('video')
+      const player = {
+        element, emit, record, surface, commands: [], updates: 0, disposed: 0,
+        accessAtCreate: document.getElementById('access').children.length,
+        update() { player.updates++ },
+        command(...args) { player.commands.push(args); state.log.push('command') },
+        dispose() { player.disposed++; state.log.push('dispose') },
+      }
+      state.players.push(player)
+      state.log.push('create')
+      state.onCreate?.(player)
+      return player
+    }
+    return { state, exports, opts: { slots: [{ id: 7, create }] } }
+  }
+  const redraw = surface => emitEvent(surface, 'pointerleave', {})
+
+  // Mounts one layer before #access, commands once inside the requesting send, survives redraws.
+  {
+    const media = makeMedia(), { state } = media
+    state.onCreate = p => p.emit(1, 10000, 0)
+    await runHostScenario(ABI_VERSION, async ({ doc, surface, access, winObj, getClosed }) => {
+      const [player] = state.players
+      assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'media', 'access', 'overlay', 'overlay-labels', 'access-overlay'])
+      assert.equal(player.accessAtCreate, 0, 'reconcile runs before semantics')
+      assert.equal(access.children.length, 1)
+      // An event emitted while the send was active waited for it, then drove one more step.
+      await flush()
+      assert.deepEqual(state.events, [[7, 1, 1, 10000, 0]])
+      assert.deepEqual(state.log, ['step', 'create', 'event', 'step'])
+
+      for (let i = 0; i < 3; i++) redraw(surface)
+      assert.equal(state.players.length, 1)
+      assert.deepEqual(player.commands, [])
+
+      Object.assign(state.record, { serial: 1, opcode: 1 })
+      redraw(surface)
+      assert.deepEqual(player.commands, [[1, 0, 1]], 'synchronous with the send')
+      for (let i = 0; i < 3; i++) redraw(surface)
+      assert.equal(player.commands.length, 1)
+      // Seeking to the same time twice needs two serials and gets two commands.
+      Object.assign(state.record, { serial: 2, opcode: 3, argument: 500 })
+      redraw(surface)
+      state.record.serial = 3
+      redraw(surface)
+      assert.deepEqual(player.commands.slice(1), [[3, 500, 2], [3, 500, 3]])
+
+      // A new generation disposes first, drops the old player's queued and late events, and
+      // accepts a restarted serial.
+      state.events.length = 0
+      state.log.length = 0
+      state.onCreate = null
+      player.emit(5, 1, 0)
+      Object.assign(state.record, { generation: 2, serial: 1, opcode: 1, argument: 0 })
+      redraw(surface)
+      player.emit(5, 2, 0)
+      await flush()
+      assert.deepEqual(state.events, [])
+      assert.deepEqual(state.log, ['step', 'dispose', 'create', 'command'])
+      const media = doc.getElementById('media')
+      assert.equal(media.children.length, 1)
+      assert.equal(player.disposed, 1)
+
+      // Invisible keeps the player; absence removes it; remounting never replays a command.
+      const second = state.players[1]
+      state.places = [{ slotId: 7, visible: false }]
+      redraw(surface)
+      assert.equal(second.disposed, 0)
+      assert.equal(media.children[0].style.display, 'none')
+      state.places = []
+      redraw(surface)
+      assert.equal(second.disposed, 1)
+      assert.equal(media.children.length, 0)
+      state.places = [{ slotId: 7 }]
+      redraw(surface)
+      assert.equal(state.players.length, 3)
+      assert.deepEqual(state.players[2].commands, [])
+
+      // No record, or a record for an unregistered slot, mounts nothing.
+      const record = state.record
+      state.record = null
+      redraw(surface)
+      assert.equal(state.players[2].disposed, 1)
+      state.record = { ...record, slot: 8 }
+      state.places = [{ slotId: 7 }, { slotId: 8 }]
+      redraw(surface)
+      assert.equal(media.children.length, 0)
+
+      // Duplicate and overlay placements are refused with one diagnostic each.
+      const errors = [], origError = console.error
+      console.error = msg => errors.push(msg)
+      try {
+        state.record = record
+        for (const places of [[{ slotId: 7 }, { slotId: 7 }], [{ slotId: 7, overlay: true }]]) {
+          state.places = places
+          redraw(surface)
+          redraw(surface)
+        }
+      } finally {
+        console.error = origError
+      }
+      assert.equal(media.children.length, 0)
+      assert.equal(errors.length, 2)
+      assert.match(errors[0], /placed 2 times/)
+      assert.match(errors[1], /overlay layer/)
+
+      // Modal frames make the layer inert.
+      state.places = [{ slotId: 7 }]
+      state.flags = FLAG_MODAL
+      redraw(surface)
+      assert.equal(media.inert, true)
+      state.flags = 0
+      redraw(surface)
+      assert.equal(media.inert, false)
+
+      // Quit disposes, discards queued events, and removes the created layer.
+      const last = state.players.at(-1)
+      state.events.length = 0
+      last.emit(5, 3, 0)
+      state.flags = FLAG_QUIT
+      redraw(surface)
+      await flush()
+      assert.equal(last.disposed, 1)
+      assert.deepEqual(state.events, [])
+      assert.equal(getClosed(), 1)
+      assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'access'])
+      winObj.emit('pagehide', { persisted: false })
+      assert.equal(last.disposed, 1)
+    }, media)
+  }
+
+  // A trap, page exit, and explicit teardown each dispose exactly once.
+  for (const end of [
+    ({ surface, state }) => { state.trap = new Error('trap'); redraw(surface) },
+    ({ winObj }) => winObj.emit('pagehide', { persisted: false }),
+    ({ stop }) => { stop(); stop() },
+  ]) {
+    const media = makeMedia()
+    await runHostScenario(ABI_VERSION, async ctx => {
+      end({ ...ctx, state: media.state })
+      assert.equal(media.state.players.length, 1)
+      assert.equal(media.state.players[0].disposed, 1)
+      assert.equal(ctx.doc.getElementById('media'), null)
+    }, media)
+  }
+
+  // Opting in without the exports, or binding a slot twice, fails startup and cleans up.
+  {
+    const media = makeMedia()
+    const check = ({ surface, getClosed }) => {
+      assert.equal(getClosed(), 1)
+      assert.deepEqual(surface.children.map(c => c.id), ['back', 'labels', 'access'])
+    }
+    await runHostScenario(ABI_VERSION, check, { opts: media.opts, rejects: /read_video_v1 and video_event_v1/ })
+    await runHostScenario(ABI_VERSION, check, {
+      ...media, opts: { slots: [...media.opts.slots, ...media.opts.slots] }, rejects: /bound twice/,
+    })
+    assert.equal(media.state.players.length, 0)
+  }
 }
 
 // 17. IME-safe reparenting: atomic moveBefore, deferred insertBefore during composition, and re-entrancy guard.

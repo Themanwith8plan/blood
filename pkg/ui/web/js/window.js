@@ -10,6 +10,12 @@ export { ABI_VERSION, HEADER_WORDS, MAX_EDIT_BYTES }
 
 const EMPTY_U8 = new Uint8Array(0)
 const MAX_I32 = 0x7fffffff
+const VIDEO_HEADER_BYTES = 32
+const MAX_VIDEO_BYTES = 16 * 1024
+const VIDEO_MODES = 2
+// Largest argument for each `read_video_v1` opcode: idle, play, pause, seek ms, volume thousandths,
+// fullscreen, mute. Anything past the end is an unknown opcode.
+const VIDEO_MAX_ARGUMENT = [0, 0, 0, 0xffffffff, 1000, 1, 1]
 const MAX_U64 = 0xffffffffffffffffn
 const MAX_U64_MS = Number(MAX_U64) / 1e6
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -142,7 +148,10 @@ export async function openWindow(bytes, width, height, reduced) {
     names: makePlane(1, e.read_surface_names),
     surfaces: makePlane(STRIDE.surface, e.read_surface_surfaces),
     input: makePlane(1, null),
+    video: makePlane(1, e.read_video_v1),
   }
+  // Optional pair: a module with only one of them has no video support.
+  const hasVideo = typeof e.read_video_v1 === 'function' && typeof e.video_event_v1 === 'function'
 
   // Zero-copy view directly into Wasm linear memory. Valid only until the next `step()`,
   // `edit()`, or `close()` call, which may reuse the buffer or detach `memory.buffer` on
@@ -194,8 +203,48 @@ export async function openWindow(bytes, width, height, reduced) {
     return out
   }
 
+  // Reads the player snapshot, copying every scalar and string out of Wasm memory.
+  // May grow memory, so `step()` calls it before taking the frame's views.
+  function readVideo() {
+    const plane = planes.video
+    const read = () => {
+      const n = callExport(() => plane.readFn(handle, plane.ptr, plane.cap)) >>> 0
+      if (n > MAX_VIDEO_BYTES) throw Error(`Video record exceeds ${MAX_VIDEO_BYTES} bytes (${n})`)
+      return n
+    }
+    ensurePlane(plane, 256)
+    let n = read()
+    if (n > plane.cap) {
+      ensurePlane(plane, n)
+      n = read()
+    }
+    if (n === 0) return null
+    if (n < VIDEO_HEADER_BYTES || n > plane.cap) throw Error(`Invalid video record length (${n})`)
+    const buffer = e.memory.buffer
+    const d = new DataView(buffer, plane.ptr, VIDEO_HEADER_BYTES)
+    const [slot, generation, serial, mode, opcode, argument, sourceLen, trackLen] =
+      Array.from({ length: 8 }, (_, i) => d.getUint32(i * 4, true))
+    if (sourceLen === 0 || VIDEO_HEADER_BYTES + sourceLen + trackLen !== n) throw Error('Invalid video record range')
+    if (mode >= VIDEO_MODES) throw Error(`Unknown video mode ${mode}`)
+    if (opcode >= VIDEO_MAX_ARGUMENT.length) throw Error(`Unknown video opcode ${opcode}`)
+    if (argument > VIDEO_MAX_ARGUMENT[opcode]) throw Error(`Invalid video argument ${argument} for opcode ${opcode}`)
+    const text = (at, len) => decoder.decode(new Uint8Array(buffer, plane.ptr + VIDEO_HEADER_BYTES + at, len))
+    return {
+      slot, generation, serial, mode, opcode, argument,
+      source: text(0, sourceLen), track: text(sourceLen, trackLen),
+    }
+  }
+
   return {
     get dead() { return dead },
+    hasVideo,
+    // Dispatches one observed playback event and returns whether Blood accepted it. Invalidates
+    // frame views like `edit()`; the caller must `step()` afterwards.
+    videoEvent(slot, generation, kind, value = 0, detail = 0) {
+      const words = [slot, generation, kind, value, detail]
+      if (!hasVideo || !words.every(v => Number.isInteger(v) && v >= 0 && v <= 0xffffffff)) return false
+      return !!callExport(() => e.video_event_v1(handle, ...words))
+    },
     edit(now, id, command, anchor, caret, data = '', basis = undefined) {
       const payload = encoder.encode(data)
       if (payload.length > MAX_EDIT_BYTES) return false
@@ -271,6 +320,7 @@ export async function openWindow(bytes, width, height, reduced) {
         const nctrl = pull(planes.controls, wantCtrl)
         const nnames = pull(planes.names, wantNames)
         const nsurf = pull(planes.surfaces, wantSurf)
+        const video = hasVideo && !(flags & FLAG_QUIT) ? readVideo() : null
 
         // Refresh memory.buffer after any blood_alloc that may have called memory.grow.
         const buffer = e.memory.buffer
@@ -293,6 +343,7 @@ export async function openWindow(bytes, width, height, reduced) {
           selection: [anchor, caret],
           controls,
           surfaces,
+          video,
           ring: !!(flags & FLAG_RING),
           modal: !(flags & FLAG_QUIT) && !!(flags & FLAG_MODAL),
           wakeup: decodeWakeup(flags, deadlineNs),

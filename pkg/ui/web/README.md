@@ -9,6 +9,7 @@ Reusable browser host adapter for `ui.App` (`namespace ui.web`; `caps: []`, depe
 - `surface_tests.blood` — Blood unit tests
 - `js/abi.js`, `js/abi_check.js` — JS wire contract and drift check against `pkg/ui` and `surface.blood`
 - `js/window.js`, `js/host.js` — WebAssembly window loader (`openWindow`), scheduling, overlay canvas, and host entry (`start`)
+- `js/portals.js` — opt-in DOM elements on `View.surface` slots (`start({ slots })`), loaded only when used
 - `js/render.js`, `js/editor.js`, `js/trap.js` — quad/label renderer, UTF-16/UTF-8 DOM editor bridge, and wasm32 trap decoder
 - `js/window_render_test.js` — standalone JS regression suite (`bun pkg/ui/web/js/window_render_test.js` or `node`)
 
