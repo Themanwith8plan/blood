@@ -279,7 +279,8 @@ priv fn policy_buffered_max_body(policy: PolicySummary, cfg_max_body: Option<u64
 }
 
 /// Validates `head`'s request target via [[Router.match_target_bytes]] and extracts any matched
-/// route's effective buffered `max_body` cap and [[BodyPlan]] with zero heap allocation.
+/// route's effective buffered `max_body` cap and [[BodyPlan]], allocating only to case-fold a path
+/// containing `A-Z`.
 @inline
 priv fn match_head_target(router: Router, rx: [u8], head: RequestHead, cfg_max_body: Option<u64>) -> (TargetOutcome, Option<u64>, BodyPlan) {
     let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]

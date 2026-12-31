@@ -5,8 +5,10 @@
 /// overly backtracking route tables.
 ///
 /// Path resolution runs before method dispatch, and per-segment precedence is strictly
-/// `static > inline-affix > {param} > *catch-all` regardless of registration order. Raw paths are
-/// split on literal `/` without pre-decoding or ASCII case folding; trailing slashes stay distinct
+/// `static > inline-affix > {param} > *catch-all` regardless of registration order. Literal text
+/// matches ASCII case-insensitively (`/Users` == `/users`, `%2D` == `%2d`): patterns are lowered
+/// at registration and request paths at lookup, while captured values keep the request's case.
+/// Raw paths are split on literal `/` without pre-decoding; trailing slashes stay distinct
 /// (`/todos` != `/todos/`), consecutive slashes stay distinct empty segments, and malformed `%`
 /// escapes or raw `%2F`/`%2f` encoded slashes are rejected.
 ///
@@ -71,7 +73,8 @@ priv const EMPTY_STATIC_SLOT: StaticSlot = StaticSlot {
 /// cannot be built.
 @derive(Eq, Show)
 pub enum RouteConflict {
-    /// Two routes share the same method and normalized path (e.g. `/users/{a}` and `/users/{b}`).
+    /// Two routes share the same method and normalized path (e.g. `/users/{a}` and `/users/{b}`, or
+    /// `/Users` and `/users`). Paths in every variant are reported case-folded.
     Duplicate { method: Method, first: u64, second: u64, path: str },
     /// Two routes on the same normalized path with different methods name a parameter differently
     /// (including inline affixes with equal prefix and suffix, or catch-alls on the same parent).
@@ -572,8 +575,8 @@ pub fn RouterBuilder.compile(move b: RouterBuilder) -> Router fails { RouteConfl
     compile_entries(b.entries)?
 }
 
-/// Compiled flat radix/prefix trie router with static fast paths and zero-allocation matching via
-/// [[Router.match_bytes]].
+/// Compiled flat radix/prefix trie router with static fast paths and ASCII case-insensitive matching
+/// via [[Router.match_bytes]].
 pub struct Router {
     priv route_count: u64,
     priv has_dynamic: bool,
@@ -678,6 +681,45 @@ priv fn join_route_path(prefix: str, pattern: str) -> str {
     out
 }
 
+priv fn has_ascii_upper(bs: [u8]) -> bool {
+    for i in 0..bs.len() {
+        if std.text.is_ascii_upper(bs[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Lowers ASCII `A-Z` in `bs`, preserving length so spans into the copy also index `bs`.
+priv fn fold_path_case(bs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        out.push(std.text.ascii_lower(bs[i]))
+    }
+    out
+}
+
+/// Lowers ASCII `A-Z` in `pat` outside `{...}`, so `{param}` names keep their case. A `*name`
+/// catch-all label is ordinary segment text and folds too (`/*filePath` captures as `filepath`).
+priv fn fold_route_case(pat: str) -> str {
+    let bs: [u8] = pat
+    if !has_ascii_upper(bs) {
+        return pat.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    let in_brace: bool = false
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b == 123 {
+            in_brace = true
+        } else if b == 125 {
+            in_brace = false
+        }
+        out.push(if in_brace { b } else { std.text.ascii_lower(b) })
+    }
+    std.bytes.to_str(out.view_of()) ?? pat.clone()
+}
+
 priv fn builder_add_inner(
     mut b: RouterBuilder,
     extra_prefix: str,
@@ -697,7 +739,7 @@ priv fn builder_add_inner(
         let base: str = join_route_path(b.prefix, extra_prefix)
         join_route_path(base, pattern)
     }
-    b.entries.push(BuilderEntry { method, path: move full, id, policy })
+    b.entries.push(BuilderEntry { method, path: fold_route_case(full), id, policy })
 }
 
 priv fn new_build_node(
@@ -1649,7 +1691,7 @@ pub fn Router.compile(routes: [Endpoint]) -> Router fails { RouteConflict } {
     for i in 0..n {
         entries.push(BuilderEntry {
             method: routes[i].method,
-            path: routes[i].path.clone(),
+            path: fold_route_case(routes[i].path),
             id: i.to_u32(),
             policy: RoutePolicy { max_body: routes[i].max_body, ..DEFAULT_POLICY },
         })
@@ -1692,7 +1734,8 @@ priv fn find_route_slot(r: Router, route_id: u64) -> Option<u64> {
 }
 
 /// Canonical registered route template for `route_id` (e.g. `"/todos/{id}"`), or `.None` when
-/// `route_id` is absent. Borrows directly from `r` with zero heap allocation.
+/// `route_id` is absent. Literal text is ASCII-lowercased; `{param}` names keep their case.
+/// Borrows directly from `r` with zero heap allocation.
 pub fn Router.route_pattern(r: Router, route_id: u32) -> Option<view str> from { r } {
     let .Some(slot) = find_route_slot(r, route_id.to_u64()) else {
         return Option<view str>.None
@@ -2174,48 +2217,36 @@ priv fn match_path_leaf(
 
 @cold
 /// `first_pct` must be the exact index of the first `%` in `path[0..plen]`, or `plen` if none exists.
-priv fn match_bytes_pct_slow(
+priv fn find_leaf_pct_slow(
     r: Router,
-    method: Method,
     path: [u8],
     first_pct: u64,
     plen: u64,
     mut spans: [ParamSpan; 16],
-) -> MatchResult from { r } {
+) -> (u32, u8) {
     let pct_state: u8 = if first_pct < plen { scan_percent(path, first_pct, plen) } else { PCT_OK }
     if pct_state == PCT_MALFORMED || (!r.has_encoded_param && pct_state == PCT_ENCODED_SLASH) {
-        return MatchResult.NotFound
+        return (NO_LEAF, 0)
     }
-    let (leaf_idx, param_count): (u32, u8) = match_path_leaf(
-        r,
-        path,
-        first_pct < plen,
-        pct_state == PCT_ENCODED_SLASH,
-        mut spans,
-    )
-    if leaf_idx == NO_LEAF {
-        return MatchResult.NotFound
-    }
-    dispatch_leaf(r, leaf_idx, method, param_count)
+    match_path_leaf(r, path, first_pct < plen, pct_state == PCT_ENCODED_SLASH, mut spans)
 }
 
 @cold
 @overflow(wrap)
 /// Callers must guarantee `r.route_count > 0`, `1 <= plen <= MAX_U32`, and with `!r.has_literal_pct`
 /// a prior `static_lookup` miss and `r.has_dynamic`.
-priv fn match_bytes_slow(
+priv fn find_leaf_slow(
     r: Router,
-    method: Method,
     path: [u8],
     plen: u64,
     mut spans: [ParamSpan; 16],
-) -> MatchResult from { r } {
+) -> (u32, u8) {
     if r.has_literal_pct || r.affixes.len() != 0 {
         let first_pct: u64 = std.bytes.find_byte(path, 0, plen, 37)
-        return match_bytes_pct_slow(r, method, path, first_pct, plen, mut spans)
+        return find_leaf_pct_slow(r, path, first_pct, plen, mut spans)
     }
     // With `!r.has_literal_pct` no static prefix contains `%`, param segments bail on any `%`,
-    // and misses return `NotFound` regardless of trailing bytes, so this literal/param walk needs
+    // and misses return `NO_LEAF` regardless of trailing bytes, so this literal/param walk needs
     // no upfront percent scan.
     let nodes: [TrieNode] = r.nodes.view_of()
     let eb: [u8] = r.edge_bytes.view_of()
@@ -2236,7 +2267,7 @@ priv fn match_bytes_slow(
                         || nodes[cur.to_u64()].wildcard_child != NO_TRIE_NODE
                     {
                         let first_pct: u64 = std.bytes.find_byte(path, pos + clen, plen, 37)
-                        return match_bytes_pct_slow(r, method, path, first_pct, plen, mut spans)
+                        return find_leaf_pct_slow(r, path, first_pct, plen, mut spans)
                     }
                     cur = child
                     pos += clen
@@ -2247,18 +2278,18 @@ priv fn match_bytes_slow(
         if pos == plen {
             let li: u32 = nodes[cur.to_u64()].leaf_idx
             if li != NO_LEAF {
-                return dispatch_leaf(r, li, method, pc.to_u8())
+                return (li, pc.to_u8())
             }
             if nodes[cur.to_u64()].wildcard_child != NO_TRIE_NODE {
-                return match_bytes_pct_slow(r, method, path, plen, plen, mut spans)
+                return find_leaf_pct_slow(r, path, plen, plen, mut spans)
             }
-            return MatchResult.NotFound
+            return (NO_LEAF, 0)
         }
         let pchild: u32 = nodes[cur.to_u64()].param_child
         if pchild != NO_TRIE_NODE && pc < MAX_ROUTER_PARAMS {
             if nodes[cur.to_u64()].wildcard_child != NO_TRIE_NODE {
                 let first_pct: u64 = std.bytes.find_byte(path, pos, plen, 37)
-                return match_bytes_pct_slow(r, method, path, first_pct, plen, mut spans)
+                return find_leaf_pct_slow(r, path, first_pct, plen, mut spans)
             }
             let last: u8 = 0
             let i: u64 = pos
@@ -2266,16 +2297,16 @@ priv fn match_bytes_slow(
                 let b: u8 = path[i]
                 if b == 47 { break }
                 if b == 37 {
-                    return match_bytes_pct_slow(r, method, path, i, plen, mut spans)
+                    return find_leaf_pct_slow(r, path, i, plen, mut spans)
                 }
                 if segment_byte_bad(b) {
-                    return MatchResult.NotFound
+                    return (NO_LEAF, 0)
                 }
                 last = b
                 i += 1
             }
             if i == pos || segment_end_bad(last) {
-                return MatchResult.NotFound
+                return (NO_LEAF, 0)
             }
             spans[pc] = ParamSpan { off: pos.to_u32(), len: (i - pos).to_u32() }
             pc += 1
@@ -2285,14 +2316,16 @@ priv fn match_bytes_slow(
         }
         if nodes[cur.to_u64()].wildcard_child != NO_TRIE_NODE {
             let first_pct: u64 = std.bytes.find_byte(path, pos, plen, 37)
-            return match_bytes_pct_slow(r, method, path, first_pct, plen, mut spans)
+            return find_leaf_pct_slow(r, path, first_pct, plen, mut spans)
         }
-        return MatchResult.NotFound
+        return (NO_LEAF, 0)
     }
-    MatchResult.NotFound
+    (NO_LEAF, 0)
 }
 
-/// Matches `method` and raw, query-stripped `path` bytes against `r` with zero heap allocations.
+/// Matches `method` and raw, query-stripped `path` bytes against `r`, ASCII case-insensitively.
+/// Allocates nothing unless `path` contains `A-Z`, which costs one allocation for a folded copy;
+/// `spans` always index the caller's original `path`.
 ///
 /// Callers must strip any `?query` suffix beforehand; `?` is treated as ordinary path data. For
 /// the full raw request-target pipeline (splitting `?query`, rejecting bare `#`, handling
@@ -2309,29 +2342,42 @@ priv fn match_bytes_slow(
 /// filesystem paths). Captured spans are written into `spans[0..param_count]`; slots at or beyond
 /// `param_count` are unspecified scratch. `HEAD` falls back to `GET` on the matched leaf only when
 /// no explicit `HEAD` route is registered and `allow_head` is enabled.
-@inline
 @overflow(wrap)
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 1)
 pub fn Router.match_bytes(
     r: Router,
     method: Method,
     path: [u8],
     mut spans: [ParamSpan; 16],
 ) -> MatchResult from { r } {
+    let (leaf_idx, param_count): (u32, u8) = if has_ascii_upper(path) {
+        let folded: Vec<u8> = fold_path_case(path)
+        find_leaf(r, folded.view_of(), mut spans)
+    } else {
+        find_leaf(r, path, mut spans)
+    }
+    if leaf_idx == NO_LEAF {
+        return MatchResult.NotFound
+    }
+    dispatch_leaf(r, leaf_idx, method, param_count)
+}
+
+/// Leaf and capture count for a case-folded `path`, or `NO_LEAF`. Returns indices rather than a
+/// [[MatchResult]] so no result borrows the caller's temporary folded copy.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn find_leaf(r: Router, path: [u8], mut spans: [ParamSpan; 16]) -> (u32, u8) {
     let plen: u64 = path.len()
     if r.route_count == 0 || plen == 0 || plen > MAX_U32 {
-        return MatchResult.NotFound
+        return (NO_LEAF, 0)
     }
     if !r.has_literal_pct {
         let static_leaf: u32 = static_lookup(r, path)
-        if static_leaf != NO_LEAF {
-            return dispatch_leaf(r, static_leaf, method, 0)
-        }
-        if !r.has_dynamic {
-            return MatchResult.NotFound
+        if static_leaf != NO_LEAF || !r.has_dynamic {
+            return (static_leaf, 0)
         }
     }
-    match_bytes_slow(r, method, path, plen, mut spans)
+    find_leaf_slow(r, path, plen, mut spans)
 }
 
 @inline(always)
@@ -2372,14 +2418,17 @@ priv fn dispatch_target_leaf(
     TargetMatch.WrongMethod { allow: r.allow_buf[a_off..a_off + a_len] }
 }
 
-/// Runs the explicit raw request-target pipeline against `r` with zero heap allocations:
-/// split query on raw `?`, reject bare `#` anywhere in `target`, handle asterisk-form `OPTIONS *`
-/// (`204` + [[Router.options_allow]]; any other method with `*` or `*?...`, missing leading `/`,
+/// Runs the explicit raw request-target pipeline against `r`, matching the path ASCII
+/// case-insensitively and allocating nothing unless the path (not the query) contains `A-Z`, which
+/// costs one allocation for a folded copy; `spans` and `query` always index the original `target`.
+/// Steps: split query on raw `?`, reject bare `#` anywhere in `target`, handle asterisk-form
+/// `OPTIONS *` (`204` + [[Router.options_allow]]; any other method with `*` or `*?...`, missing leading `/`,
 /// empty/oversized target, malformed `%` escape, or disallowed raw `%2F`/`%2f` returns
 /// [[TargetMatch.BadTarget]]), and match raw path bytes without decoding before splitting on `/`.
 ///
 /// On a hit, returns the matched route's flattened [[PolicySummary]] directly from its leaf in O(1).
-@budget(max_heap_allocs: 0)
+@overflow(wrap)
+@budget(max_heap_allocs: 1)
 pub fn Router.match_target_bytes(
     r: Router,
     method: Method,
@@ -2412,31 +2461,48 @@ pub fn Router.match_target_bytes(
         return TargetMatch.BadTarget
     }
     let path: [u8] = target[0..path_len]
-    if !r.has_literal_pct {
-        let static_leaf: u32 = static_lookup(r, path)
-        if static_leaf != NO_LEAF {
-            return dispatch_target_leaf(r, static_leaf, method, 0, query, has_query)
-        }
+    let (leaf_idx, param_count, bad): (u32, u8, bool) = if has_ascii_upper(path) {
+        let folded: Vec<u8> = fold_path_case(path)
+        find_target_leaf(r, folded.view_of(), mut spans)
+    } else {
+        find_target_leaf(r, path, mut spans)
     }
-    let first_pct: u64 = std.bytes.find_byte(path, 0, path_len, 37)
-    let pct_state: u8 = if first_pct < path_len { scan_percent(path, first_pct, path_len) } else { PCT_OK }
-    if pct_state == PCT_MALFORMED || (!r.has_encoded_param && pct_state == PCT_ENCODED_SLASH) {
-        return TargetMatch.BadTarget
-    }
-    if r.route_count == 0 {
-        return TargetMatch.NotFound
-    }
-    let path_has_enc_slash: bool = pct_state == PCT_ENCODED_SLASH
-    let (leaf_idx, param_count): (u32, u8) = match_path_leaf(r, path, first_pct < path_len, path_has_enc_slash, mut spans)
     if leaf_idx == NO_LEAF {
-        return if path_has_enc_slash { TargetMatch.BadTarget } else { TargetMatch.NotFound }
+        return if bad { TargetMatch.BadTarget } else { TargetMatch.NotFound }
     }
     dispatch_target_leaf(r, leaf_idx, method, param_count, query, has_query)
 }
 
-/// Drop-in wrapper over [[Router.match_bytes]] matching [[http.resolve]]'s contract for filling
-/// `hit` on a hit (and leaving `hit` unchanged on `WrongMethod` or `None`). Callers must pass a
-/// query-stripped `path` (`?` is treated as ordinary path data) and the separate `query` string.
+/// [[find_leaf]] for a non-empty case-folded target path; the `bool` reports a miss caused by a
+/// malformed `%` escape or disallowed `%2f` ([[TargetMatch.BadTarget]]).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn find_target_leaf(r: Router, path: [u8], mut spans: [ParamSpan; 16]) -> (u32, u8, bool) {
+    if !r.has_literal_pct {
+        let static_leaf: u32 = static_lookup(r, path)
+        if static_leaf != NO_LEAF {
+            return (static_leaf, 0, false)
+        }
+    }
+    let plen: u64 = path.len()
+    let first_pct: u64 = std.bytes.find_byte(path, 0, plen, 37)
+    let pct_state: u8 = if first_pct < plen { scan_percent(path, first_pct, plen) } else { PCT_OK }
+    if pct_state == PCT_MALFORMED || (!r.has_encoded_param && pct_state == PCT_ENCODED_SLASH) {
+        return (NO_LEAF, 0, true)
+    }
+    if r.route_count == 0 {
+        return (NO_LEAF, 0, false)
+    }
+    let has_enc_slash: bool = pct_state == PCT_ENCODED_SLASH
+    let (leaf_idx, param_count): (u32, u8) = match_path_leaf(r, path, first_pct < plen, has_enc_slash, mut spans)
+    (leaf_idx, param_count, has_enc_slash)
+}
+
+/// Wrapper over [[Router.match_bytes]] matching [[http.resolve]]'s contract for filling `hit` on a
+/// hit (and leaving `hit` unchanged on `WrongMethod` or `None`), except that paths match ASCII
+/// case-insensitively ([[http.resolve]] compares exact bytes). Param values keep `path`'s case.
+/// Callers must pass a query-stripped `path` (`?` is treated as ordinary path data) and the separate
+/// `query` string.
 pub fn Router.resolve(r: Router, method: Method, path: str, query: str, mut hit: Hit) -> Found {
     let spans: [ParamSpan; 16] = [EMPTY_PARAM_SPAN; 16]
     match r.match_bytes(method, path, mut spans) {

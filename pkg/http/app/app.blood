@@ -442,7 +442,8 @@ priv fn populate_request_match(router: Router, mut req: Request) {
 /// `req.allow` (empty unless `405`), and invokes [[App.handle]].
 ///
 /// Performs zero heap allocations on `404` and on matched routes whose pattern fits inline (or
-/// fits the reused `req.pattern` capacity), and on `405` whenever `Allow` fits inline.
+/// fits the reused `req.pattern` capacity), and on `405` whenever `Allow` fits inline, except one
+/// case-folded copy when the request path contains `A-Z`.
 /// Authority-form `CONNECT host:port` requests route as path `/` with the tunnel target stored
 /// in `req.head.authority`. Unused `req.params` slots are cleared on every call. Note that on
 /// `HEAD` requests the returned [[Response]] keeps its body intact so callers serializing with

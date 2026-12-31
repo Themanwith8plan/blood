@@ -30,6 +30,17 @@ priv fn v2_target_no_alloc(
     r.match_target_bytes(method, target, mut spans)
 }
 
+/// Targets whose path has `A-Z` may allocate only their one case-folded copy.
+@budget(max_heap_allocs: 1)
+priv fn v2_target_one_alloc(
+    r: Router,
+    method: Method,
+    target: [u8],
+    mut spans: [ParamSpan; 16],
+) -> TargetMatch from { r } {
+    r.match_target_bytes(method, target, mut spans)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn v2_policy_no_alloc(r: Router, id: u32) -> Option<PolicySummary> {
     r.policy(id)
@@ -181,7 +192,7 @@ test "router_v2: OPTIONS *, options_allow, query splitting, bare #, and raw targ
     assert v2_target_no_alloc(empty, Method.Get, b"*", mut spans) is TargetMatch.BadTarget
     assert v2_target_no_alloc(empty, Method.Get, b"/x", mut spans) is TargetMatch.NotFound
     assert v2_target_no_alloc(empty, Method.Get, b"/%zz", mut spans) is TargetMatch.BadTarget
-    assert v2_target_no_alloc(empty, Method.Get, b"/a%2Fb", mut spans) is TargetMatch.BadTarget
+    assert v2_target_one_alloc(empty, Method.Get, b"/a%2Fb", mut spans) is TargetMatch.BadTarget
     assert v2_target_no_alloc(empty, Method.Get, b"/a#b", mut spans) is TargetMatch.BadTarget
 
     // Stream-only router omits implicit HEAD in `options_allow`.
@@ -222,8 +233,8 @@ test "router_v2: OPTIONS *, options_allow, query splitting, bare #, and raw targ
         "/items/a%2fb",
         "/items/a%2F%zz",
     ] {
-        assert v2_target_no_alloc(r, Method.Get, bad, mut spans) is TargetMatch.BadTarget
-        assert v2_target_no_alloc(r, Method.Options, bad, mut spans) is TargetMatch.BadTarget
+        assert v2_target_one_alloc(r, Method.Get, bad, mut spans) is TargetMatch.BadTarget
+        assert v2_target_one_alloc(r, Method.Options, bad, mut spans) is TargetMatch.BadTarget
     }
 
     // Query splitting preserves `%2F` inside query while distinguishing `/x?` from `/x`.
@@ -290,7 +301,7 @@ test "router_v2: opt-in ParamEncoding.Encoded permits %2F in {param} while keepi
     }
 
     // WrongMethod on encoded-slash param still reports canonical Allow.
-    assert v2_target_no_alloc(r, Method.Post, b"/projects/org%2Frepo", mut spans) is
+    assert v2_target_one_alloc(r, Method.Post, b"/projects/org%2Frepo", mut spans) is
         .WrongMethod { allow } && std.bytes.eq(allow, b"GET, HEAD")
 
     // Raw `/` still splits segments (never decoded before splitting).
@@ -326,7 +337,7 @@ test "router_v2: opt-in ParamEncoding.Encoded permits %2F in {param} while keepi
         "/a/1%2F2/tail",
     ] {
         assert r.match_bytes(Method.Get, bad, mut spans) is MatchResult.NotFound
-        assert v2_target_no_alloc(r, Method.Get, bad, mut spans) is TargetMatch.BadTarget
+        assert v2_target_one_alloc(r, Method.Get, bad, mut spans) is TargetMatch.BadTarget
     }
 
     // Encoded `/a/{x}` and `/enc-tail/{x}/meta` succeed; strict `/a/plain/strict` and `/projects/pinned` succeed.
@@ -336,13 +347,13 @@ test "router_v2: opt-in ParamEncoding.Encoded permits %2F in {param} while keepi
     assert r.match_bytes(Method.Get, b"/projects/pinned", mut spans) is MatchResult.Found { index: 12, param_count: 0 }
     // Literal prefix match sharing leading char with `/projects/pinned` falls through to encoded param.
     let pp: [u8] = b"/projects/pinned%2Fv2"
-    assert v2_target_no_alloc(r, Method.Get, pp, mut spans) is
+    assert v2_target_one_alloc(r, Method.Get, pp, mut spans) is
         .Found { index: 1, param_count: 1, .. }
     assert v2_span_eq(pp, spans[0], b"pinned%2Fv2")
 
     // Backtrack from strict `/bt/{x}/end` to encoded `/bt/{x}/{y}`.
     let bt_enc: [u8] = b"/bt/1%2F2/end"
-    assert v2_target_no_alloc(r, Method.Get, bt_enc, mut spans) is
+    assert v2_target_one_alloc(r, Method.Get, bt_enc, mut spans) is
         .Found { index: 10, param_count: 2, .. }
     assert v2_span_eq(bt_enc, spans[0], b"1%2F2")
     assert v2_span_eq(bt_enc, spans[1], b"end")
@@ -463,6 +474,11 @@ test "router_v2: HostRouter exact, single-label wildcard, IPv4/IPv6, SNI agreeme
     let spans: [ParamSpan; 16] = v2_spans()
     assert v2_host_match_no_alloc(hr, .Some(b"api.example.com"), b"api.example.com", Method.Get, b"/v1", mut spans)
         == HostMatch.Found { host_index: idx_api, index: 10, param_count: 0 }
+    // Uppercase paths need one folded copy, which must fit the lookups' own budgets.
+    assert hr.match_bytes(.None, b"api.example.com", Method.Get, b"/V1", mut spans)
+        == HostMatch.Found { host_index: idx_api, index: 10, param_count: 0 }
+    assert hr.match_target_bytes(.None, b"api.example.com", Method.Get, b"/V1?Q=A", mut spans)
+        is HostTargetMatch.Found { index: 10, has_query: true, .. }
     assert v2_host_match_no_alloc(hr, .None, b"api.example.com", Method.Delete, b"/v1", mut spans)
         is .WrongMethod { host_index, allow } &&
         host_index == idx_api && std.bytes.eq(allow, b"GET, HEAD, POST")

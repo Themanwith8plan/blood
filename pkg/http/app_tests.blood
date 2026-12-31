@@ -580,7 +580,6 @@ priv layer PathFirstApp: App {
         b.add(Method.Post, "/items/me", 3u32)?
         b.add(Method.Delete, "/items/{id}", 4u32)?
         b.add(Method.Get, "/a%2Fb", 5u32)?
-        b.add(Method.Get, "/a%2fb", 6u32)?
     }
 
     fn handle(mut req: Request) -> Response {

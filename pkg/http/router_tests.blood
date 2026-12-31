@@ -51,6 +51,17 @@ priv fn check_match_no_alloc(
     r.match_bytes(method, path, mut spans)
 }
 
+/// Paths with `A-Z` may allocate only their one case-folded copy.
+@budget(max_heap_allocs: 1)
+priv fn check_match_one_alloc(
+    r: Router,
+    method: Method,
+    path: [u8],
+    mut spans: [ParamSpan; 16],
+) -> MatchResult from { r } {
+    r.match_bytes(method, path, mut spans)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn check_pattern_no_alloc(r: Router, id: u32) -> Option<view str> from { r } {
     r.route_pattern(id)
@@ -78,7 +89,6 @@ test "router: static routes, root, trailing slashes, empty segments, case, and r
         get_route("/health"),
         get_route("/users"),
         get_route("/users/"),
-        get_route("/Users"),
         get_route("/api/v1/users"),
         get_route("/api/v1/items"),
         get_route("/api/v2/users"),
@@ -87,23 +97,24 @@ test "router: static routes, root, trailing slashes, empty segments, case, and r
         get_route("/a/b"),
     ]
     let r: Router = must_compile(routes)
-    assert r.len() == 11
+    assert r.len() == 10
     let hit: Hit = empty_hit()
     assert r.resolve(Method.Get, "/", "", mut hit) == Found.Some { index: 0 }
     assert r.resolve(Method.Get, "/health", "", mut hit) == Found.Some { index: 1 }
     assert r.resolve(Method.Get, "/users", "", mut hit) == Found.Some { index: 2 }
     assert r.resolve(Method.Get, "/users/", "", mut hit) == Found.Some { index: 3 }
-    assert r.resolve(Method.Get, "/Users", "", mut hit) == Found.Some { index: 4 }
-    assert r.resolve(Method.Get, "/api/v1/users", "", mut hit) == Found.Some { index: 5 }
-    assert r.resolve(Method.Get, "/api/v1/items", "", mut hit) == Found.Some { index: 6 }
-    assert r.resolve(Method.Get, "/api/v2/users", "", mut hit) == Found.Some { index: 7 }
-    assert r.resolve(Method.Get, "/ap", "", mut hit) == Found.Some { index: 8 }
-    assert r.resolve(Method.Get, "/a//b", "", mut hit) == Found.Some { index: 9 }
-    assert r.resolve(Method.Get, "/a/b", "", mut hit) == Found.Some { index: 10 }
+    assert r.resolve(Method.Get, "/Users", "", mut hit) == Found.Some { index: 2 }
+    assert r.resolve(Method.Get, "/api/v1/users", "", mut hit) == Found.Some { index: 4 }
+    assert r.resolve(Method.Get, "/api/v1/items", "", mut hit) == Found.Some { index: 5 }
+    assert r.resolve(Method.Get, "/api/v2/users", "", mut hit) == Found.Some { index: 6 }
+    assert r.resolve(Method.Get, "/ap", "", mut hit) == Found.Some { index: 7 }
+    assert r.resolve(Method.Get, "/a//b", "", mut hit) == Found.Some { index: 8 }
+    assert r.resolve(Method.Get, "/a/b", "", mut hit) == Found.Some { index: 9 }
     assert hit.params.len() == 0
-    // Partial prefixes, wrong case, trailing slashes, and uncollapsed slashes stay distinct.
-    assert r.resolve(Method.Get, "/USERS", "", mut hit) == Found.None
-    assert r.resolve(Method.Get, "/Health", "", mut hit) == Found.None
+    // ASCII case never distinguishes routes.
+    assert r.resolve(Method.Get, "/USERS", "", mut hit) == Found.Some { index: 2 }
+    assert r.resolve(Method.Get, "/Health", "", mut hit) == Found.Some { index: 1 }
+    // Partial prefixes, trailing slashes, and uncollapsed slashes stay distinct.
     assert r.resolve(Method.Get, "/api", "", mut hit) == Found.None
     assert r.resolve(Method.Get, "/api/v1", "", mut hit) == Found.None
     assert r.resolve(Method.Get, "/api/v1/u", "", mut hit) == Found.None
@@ -180,8 +191,11 @@ test "router: inline affixes match prefix, suffix, and both while rejecting empt
     assert r.resolve(Method.Get, "/items/v1-9.xml", "", mut hit) == Found.Some { index: 8 }
     assert hit.params[0].value == "9"
 
-    // Case-sensitive suffix and empty / overlapping / invalid middles rejected.
-    assert r.resolve(Method.Get, "/files/a.JSON", "", mut hit) == Found.None
+    // Suffixes match in any case; the captured middle keeps the request's case.
+    assert r.resolve(Method.Get, "/files/A.JSON", "", mut hit) == Found.Some { index: 0 }
+    assert hit.params[0].value == "A"
+
+    // Empty / overlapping / invalid middles rejected.
     assert r.resolve(Method.Get, "/files/.json", "", mut hit) == Found.None
     assert r.resolve(Method.Get, "/files/..json", "", mut hit) == Found.None
     assert r.resolve(Method.Get, "/files/...json", "", mut hit) == Found.None
@@ -1017,9 +1031,7 @@ test "router: path-first 405 across mixed static, affix, param, wildcard, and dy
 test "router: rejects raw %2F and %2f across static, literal, affix, param, and catch-all segments" {
     let r: Router = must_compile([
         get_route("/a%2Fb"),
-        get_route("/a%2fb"),
         get_route("/%2F"),
-        get_route("/%2f"),
         get_route("/a%2Fb/{id}"),
         get_route("/users/{id}/a%2fb"),
         get_route("/files-pfx/pre%2F{name}.json"),
@@ -1029,7 +1041,6 @@ test "router: rejects raw %2F and %2f across static, literal, affix, param, and 
         get_route("/assets/*path"),
         get_route("/ok%20space"),
         get_route("/ok%2Ddash"),
-        get_route("/ok%2ddash"),
     ])
     let hit: Hit = empty_hit()
     for bad in [
@@ -1056,20 +1067,91 @@ test "router: rejects raw %2F and %2f across static, literal, affix, param, and 
     }
 
     // Safe percent-escapes and double-encoded `%252F` continue to match.
-    assert r.resolve(Method.Get, "/ok%20space", "", mut hit) == Found.Some { index: 11 }
-    assert r.resolve(Method.Get, "/ok%2Ddash", "", mut hit) == Found.Some { index: 12 }
-    assert r.resolve(Method.Get, "/ok%2ddash", "", mut hit) == Found.Some { index: 13 }
-    assert r.resolve(Method.Get, "/users/a%20b", "", mut hit) == Found.Some { index: 9 }
+    assert r.resolve(Method.Get, "/ok%20space", "", mut hit) == Found.Some { index: 9 }
+    assert r.resolve(Method.Get, "/ok%2Ddash", "", mut hit) == Found.Some { index: 10 }
+    assert r.resolve(Method.Get, "/ok%2ddash", "", mut hit) == Found.Some { index: 10 }
+    assert r.resolve(Method.Get, "/users/a%20b", "", mut hit) == Found.Some { index: 7 }
     assert hit.params[0].value == "a%20b"
-    assert r.resolve(Method.Get, "/users/a%2Db", "", mut hit) == Found.Some { index: 9 }
+    assert r.resolve(Method.Get, "/users/a%2Db", "", mut hit) == Found.Some { index: 7 }
     assert hit.params[0].value == "a%2Db"
-    assert r.resolve(Method.Get, "/users/a%2db", "", mut hit) == Found.Some { index: 9 }
-    assert r.resolve(Method.Get, "/users/%252F", "", mut hit) == Found.Some { index: 9 }
+    assert r.resolve(Method.Get, "/users/a%2db", "", mut hit) == Found.Some { index: 7 }
+    assert r.resolve(Method.Get, "/users/%252F", "", mut hit) == Found.Some { index: 7 }
 
     let spans: [ParamSpan; 16] = empty_spans()
-    assert check_match_no_alloc(r, Method.Get, b"/a%2Fb", mut spans) is MatchResult.NotFound
+    assert check_match_one_alloc(r, Method.Get, b"/a%2Fb", mut spans) is MatchResult.NotFound
     assert check_match_no_alloc(r, Method.Get, b"/a%2fb", mut spans) is MatchResult.NotFound
-    assert check_match_no_alloc(r, Method.Get, b"/users/a%2Fb", mut spans) is MatchResult.NotFound
+    assert check_match_one_alloc(r, Method.Get, b"/users/a%2Fb", mut spans) is MatchResult.NotFound
+}
+
+test "router: static, hashed, builder, and target paths match in any ASCII case" {
+    let spans: [ParamSpan; 16] = empty_spans()
+    let r: Router = must_compile([get_route("/items/recent"), get_route("/Localization/Cultures")])
+    assert_get_match(r, b"/Items/Recent", 0, [], mut spans)
+    assert_get_match(r, b"/localization/cultures", 1, [], mut spans)
+    assert_get_match(r, b"/Localization/cultures", 1, [], mut spans)
+    let hit: Hit = empty_hit()
+    assert r.resolve(Method.Get, "/Items/Recent", "", mut hit) == Found.Some { index: 0 }
+    // Only `A-Z` folds: `[` / `{` and `@` / `` ` `` differ by the same bit but stay distinct.
+    let r_punct: Router = must_compile([get_route("/x[y"), get_route("/x@y"), get_route("/É")])
+    assert r_punct.match_bytes(Method.Get, b"/x{y", mut spans) is MatchResult.NotFound
+    assert r_punct.match_bytes(Method.Get, b"/x`y", mut spans) is MatchResult.NotFound
+    assert r_punct.match_bytes(Method.Get, "/é", mut spans) is MatchResult.NotFound
+    assert_get_match(r_punct, "/É", 2, [], mut spans)
+
+    let routes: Vec<Endpoint> = Vec.new()
+    for i in 0..15 {
+        routes.push(get_route("/Svc/Item$i"))
+    }
+    let r_hash: Router = must_compile(routes)
+    assert r_hash.static_slots.len() > 0
+    assert_get_match(r_hash, b"/svc/item7", 7, [], mut spans)
+    assert_get_match(r_hash, b"/SVC/ITEM7", 7, [], mut spans)
+
+    // Mounted prefixes fold too, and target spans index the original bytes.
+    let b: RouterBuilder = RouterBuilder.new()
+    b.push_prefix("/Api")?
+    b.add_prefixed("/V1", Method.Get, "/Users/{userId}", 7)?
+    let rb: Router = b.compile()?
+    assert rb.route_pattern(7) is .Some(p) && p == "/api/v1/users/{userId}"
+    let t: [u8] = b"/API/v1/users/Ab?Next=Cd"
+    let assert .Found { index, param_count, query, .. } = rb.match_target_bytes(Method.Get, t, mut spans)
+    assert index == 7 && param_count == 1
+    assert span_eq(t, spans[0], b"Ab") && span_eq(t, query, b"Next=Cd")
+}
+
+test "router: case folding keeps param values and brace names but folds catch-all labels" {
+    let r: Router = must_compile([
+        get_route("/users/{id}"),
+        get_route("/Files/{fileName}"),
+        get_route("/Assets/*filePath"),
+    ])
+    let hit: Hit = empty_hit()
+    assert_resolved_params(r, "/Users/WizardUser", 0, "/users/{id}", [("id", "WizardUser")], mut hit)
+    assert_resolved_params(r, "/files/My%20Doc%2D1", 1, "/files/{fileName}", [("fileName", "My%20Doc%2D1")], mut hit)
+    assert_resolved_params(r, "/assets/Js/App.js", 2, "/assets/*filepath", [("filepath", "Js/App.js")], mut hit)
+}
+
+test "router: routes differing only in ASCII case are duplicates" {
+    assert expect_conflict([get_route("/items/{id}"), get_route("/Items/{id}")])
+        == .Some(RouteConflict.Duplicate { method: Method.Get, first: 0, second: 1, path: "/items/{id}" })
+}
+
+test "router: percent-escape hex case is equivalent in literal text" {
+    let spans: [ParamSpan; 16] = empty_spans()
+    let upper: Router = must_compile([get_route("/a%2Db")])
+    assert_get_match(upper, b"/a%2db", 0, [], mut spans)
+    let lower: Router = must_compile([get_route("/a%2db")])
+    assert_get_match(lower, b"/a%2Db", 0, [], mut spans)
+    // `%2F` and `%2f` are one route, and both spellings stay rejected at lookup.
+    assert expect_conflict([get_route("/a%2Fb"), get_route("/a%2fb")]) is .Some(RouteConflict.Duplicate { .. })
+
+    let enc: RoutePolicy = RoutePolicy { encoding: ParamEncoding.Encoded }
+    let b: RouterBuilder = RouterBuilder.new()
+    b.add(Method.Get, "/Files/{fileName}", 0, enc)?
+    let r: Router = b.compile()?
+    let hit: Hit = empty_hit()
+    assert_resolved_params(r, "/files/Dir%2FName", 0, "/files/{fileName}", [("fileName", "Dir%2FName")], mut hit)
+    assert_resolved_params(r, "/FILES/Dir%2fName", 0, "/files/{fileName}", [("fileName", "Dir%2fName")], mut hit)
 }
 
 priv fn nested_catchall_routes(depth: u64) -> Vec<Endpoint> {

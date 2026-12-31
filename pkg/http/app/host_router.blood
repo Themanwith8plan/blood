@@ -1,6 +1,6 @@
 /// Virtual-host router (`http.HostRouter`) layering exact DNS, IPv4, bracketed IPv6, and
 /// single-label wildcard (`*.example.com`) host selection plus TLS SNI agreement over compiled
-/// [[Router]] tables, with zero heap allocations on lookup.
+/// [[Router]] tables. Lookups allocate only to case-fold a path containing `A-Z`.
 ///
 /// Host selection precedence is strictly `exact > single-label wildcard > default`. Because
 /// wildcards match exactly one DNS label (`*.example.com` matches `a.example.com` but not
@@ -60,7 +60,7 @@ pub enum HostSelect {
     InvalidHost,
 }
 
-/// Zero-allocation combined host and path match outcome returned by [[HostRouter.match_bytes]].
+/// Combined host and path match outcome returned by [[HostRouter.match_bytes]].
 @derive(Copy)
 pub enum HostMatch {
     /// Matched virtual host `host_index` and route `index` with `param_count` captured spans.
@@ -119,7 +119,7 @@ impl std.Show for HostMatch {
     }
 }
 
-/// Zero-allocation combined host and raw request-target match outcome returned by
+/// Combined host and raw request-target match outcome returned by
 /// [[HostRouter.match_target_bytes]].
 @derive(Copy)
 pub enum HostTargetMatch {
@@ -266,7 +266,7 @@ pub struct HostRouterBuilder {
 }
 
 /// Compiled immutable virtual-host router mapping validated TLS SNI + HTTP `Host` values to
-/// [[Router]] instances with zero heap allocations on lookup.
+/// [[Router]] instances with zero-allocation host selection.
 pub struct HostRouter {
     priv routers: Vec<Router>,
     priv exact: HostTable,
@@ -793,8 +793,8 @@ pub fn HostRouter.select_host(h: HostRouter, sni: Option<[u8]>, host: [u8]) -> H
 }
 
 /// Selects the virtual host for `(sni, host)` and runs [[Router.match_bytes]] against its compiled
-/// router with zero heap allocations.
-@budget(max_heap_allocs: 0)
+/// router. Allocates only when `path` contains `A-Z` (one case-folded copy).
+@budget(max_heap_allocs: 1)
 pub fn HostRouter.match_bytes(
     h: HostRouter,
     sni: Option<[u8]>,
@@ -819,8 +819,9 @@ pub fn HostRouter.match_bytes(
 }
 
 /// Selects the virtual host for `(sni, host)` and runs [[Router.match_target_bytes]] against its
-/// compiled router with zero heap allocations (including per-host `OPTIONS *`).
-@budget(max_heap_allocs: 0)
+/// compiled router (including per-host `OPTIONS *`). Allocates only when `target`'s path contains
+/// `A-Z` (one case-folded copy).
+@budget(max_heap_allocs: 1)
 pub fn HostRouter.match_target_bytes(
     h: HostRouter,
     sni: Option<[u8]>,
