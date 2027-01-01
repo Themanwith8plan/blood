@@ -699,6 +699,38 @@ pub extern service AndroidViewHost {
     fn set_frame_rate(host: u64, kind: u32, hz_milli: u32) = "blood_android_set_frame_rate"
 }
 
+/// Sound output of a Windows window, one WASAPI stream each, behind `Window.audio_*`.
+/// Kept separate from `WindowHost` so the pinned 62-symbol cross-platform header stays unchanged.
+/// `pkg/ui/win/ui_win.h` documents every call; each returns `0` when it is refused.
+pub extern service WinAudioHost {
+    fn open(host: u64, rate: u64, channels: u64) -> u64 = "blood_win_audio_open"
+    fn push(host: u64, samples: [u8]) -> u64 = "blood_win_audio_push"
+    fn run(host: u64, on: u64, gain: f32) -> u64 = "blood_win_audio_run"
+    fn flush(host: u64) -> u64 = "blood_win_audio_flush"
+    fn stats(host: u64, mut out: [u64]) -> u64 = "blood_win_audio_stats"
+    fn close(host: u64) -> u64 = "blood_win_audio_close"
+}
+
+/// What a window's sound stream has done since `Window.audio_open` or the last `Window.audio_flush`.
+/// All counts are frames, one sample per channel.
+@derive(Eq, Show, Copy)
+pub struct AudioStats {
+    /// Taken from the queue by the device's thread.
+    pub taken: u64 = 0
+    /// The part of `taken` the device has not played yet.
+    pub delay: u64 = 0
+    pub queued: u64 = 0
+    /// How many more `Window.audio_push` takes.
+    pub room: u64 = 0
+    /// Silence played because the queue ran dry while the stream ran.
+    pub silent: u64 = 0
+    /// Refused by `Window.audio_push` because the queue was full.
+    pub dropped: u64 = 0
+    /// The device's own format, `0` while there is no device.
+    pub mix_rate: u64 = 0
+    pub mix_channels: u64 = 0
+}
+
 /// Queries the linked platform host's capability bitmask without opening a window.
 @budget(max_heap_allocs: 0)
 pub fn host_capabilities() -> ui.Capabilities needs { ui.WindowHost } {

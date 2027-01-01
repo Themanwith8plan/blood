@@ -1145,6 +1145,53 @@ pub fn Window.clear_external(mut sh: ui.Window, slot: ui.ExternalSlot) needs { u
     }
 }
 
+/// Opens this window's sound output, held, for interleaved little-endian `f32` samples (Windows
+/// only; `rate` 8000 to 192000 Hz, 1 or 2 channels). Replaces an open one. `false` when refused or
+/// on another platform; a missing device is not a refusal, the stream starts once there is one.
+/// Like every `Window.audio_*`, call it on the thread that opened the window, which closes it too.
+@budget(max_heap_allocs: 0)
+pub fn Window.audio_open(mut sh: ui.Window, rate: u64, channels: u64) -> bool needs { ui.WinAudioHost } {
+    if !(std.os.target() is .Windows) || sh.core.host_handle() == 0 { return false }
+    ui.WinAudioHost.open(sh.core.host_handle(), rate, channels) == 1
+}
+
+/// Queues whole frames until the queue (65536 frames) is full; returns the bytes taken.
+@budget(max_heap_allocs: 0)
+pub fn Window.audio_push(mut sh: ui.Window, samples: [u8]) -> u64 needs { ui.WinAudioHost } {
+    if !(std.os.target() is .Windows) || sh.core.host_handle() == 0 { return 0 }
+    ui.WinAudioHost.push(sh.core.host_handle(), samples)
+}
+
+/// Runs or holds the output at `gain` (`0.0..=1.0`, heard at once). Holding keeps what is queued.
+@budget(max_heap_allocs: 0)
+pub fn Window.audio_run(mut sh: ui.Window, on: bool, gain: f32) -> bool needs { ui.WinAudioHost } {
+    if !(std.os.target() is .Windows) || sh.core.host_handle() == 0 { return false }
+    ui.WinAudioHost.run(sh.core.host_handle(), ui.engine.shell_flag(on), gain) == 1
+}
+
+/// Drops what is queued and restarts the counters.
+@budget(max_heap_allocs: 0)
+pub fn Window.audio_flush(mut sh: ui.Window) -> bool needs { ui.WinAudioHost } {
+    if !(std.os.target() is .Windows) || sh.core.host_handle() == 0 { return false }
+    ui.WinAudioHost.flush(sh.core.host_handle()) == 1
+}
+
+/// The stream's counters, or `None` without an open one.
+@budget(max_heap_allocs: 0)
+pub fn Window.audio_stats(sh: ui.Window) -> Option<ui.AudioStats> needs { ui.WinAudioHost } {
+    if !(std.os.target() is .Windows) || sh.core.host_handle() == 0 { return .None }
+    let w: [u64; 8] = [0u64; 8]
+    if ui.WinAudioHost.stats(sh.core.host_handle(), mut w) != 1 { return .None }
+    .Some(ui.AudioStats { taken: w[0], delay: w[1], queued: w[2], room: w[3], silent: w[4], dropped: w[5], mix_rate: w[6], mix_channels: w[7] })
+}
+
+/// Stops the output and lets go of the device.
+@budget(max_heap_allocs: 0)
+pub fn Window.audio_close(mut sh: ui.Window) -> bool needs { ui.WinAudioHost } {
+    if !(std.os.target() is .Windows) || sh.core.host_handle() == 0 { return false }
+    ui.WinAudioHost.close(sh.core.host_handle()) == 1
+}
+
 priv fn clear_staged_a11y(mut sh: ui.Window) {
     sh.a11y_nodes.clear()
     sh.a11y_removed.clear()

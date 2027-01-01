@@ -608,6 +608,8 @@ test "the native Windows Win32/DirectComposition/IMM32/UIA shell passes live off
         assert out.stdout.contains("smoke_shell_win[polish]: wheel=1 dpi_live=1 showwin=1 f11=1 appear=1 wake=1 ime_off=1 panel_top=1 -> ok")
         assert out.stdout.contains("smoke_shell_win[title255]: ok=1 -> ok")
         assert out.stdout.contains("smoke_shell_win[glass]: supported=1 probe=1 args=1 off_thread=1 dcomp=1 corner=1 theme=1 noop=1 overlay=1 panel=1 nodcomp=1 rollback=1 pre22h2=1 -> ok") || out.stdout.contains("smoke_shell_win[glass]: supported=1 probe=1 args=1 off_thread=1 dcomp=1 corner=skip theme=1 noop=1 overlay=1 panel=1 nodcomp=1 rollback=1 pre22h2=1 -> ok") || out.stdout.contains("smoke_shell_win[glass]: supported=0 probe=1 args=1 off_thread=1 dcomp=1 corner=skip theme=skip noop=skip overlay=skip panel=skip nodcomp=1 rollback=skip pre22h2=1 -> ok")
+        // `play=skip` on a machine without an output device.
+        assert out.stdout.contains("smoke_shell_win[audio]: args=1 ring=1 flush=1 play=")
         assert out.stdout.contains("smoke_shell_win: overall -> ok")
     }
 }
@@ -3372,5 +3374,74 @@ int main(void) {
         assert built.stderr == ""
         let ran = run_cmd([exe])?
         assert ran.stderr == ""
+    }
+}
+
+test "Windows sound output ramps gain, wraps its ring, and counts silence and delay against a fake device" {
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_audio")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (c, exe) = (td.join("audio.c")?, td.join("audio.exe")?)
+        std.sys.write_text(c, r##"#include "pkg/ui/win/shell_win.c"
+#include <assert.h>
+static UINT32 pad, last_n; static DWORD last_flags; static float dev[256];
+static HRESULT STDMETHODCALLTYPE get_pad(IAudioClient *c, UINT32 *out) { (void)c; *out = pad; return S_OK; }
+static HRESULT STDMETHODCALLTYPE get_buf(IAudioRenderClient *r, UINT32 n, BYTE **out) {
+    (void)r; assert(n <= 128u); *out = (BYTE *)dev; return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE put_buf(IAudioRenderClient *r, UINT32 n, DWORD flags) {
+    (void)r; last_n = n; last_flags = flags; return S_OK;
+}
+int main(void) {
+    IAudioClientVtbl cv = { .GetCurrentPadding = get_pad };
+    IAudioRenderClientVtbl rv = { .GetBuffer = get_buf, .ReleaseBuffer = put_buf };
+    IAudioClient client = { .lpVtbl = &cv }; IAudioRenderClient render = { .lpVtbl = &rv };
+    WinAudioOut o = { .client = &client, .render = &render, .cap = 100u, .gain = 1.0f };
+    WinAudio a = { .rate = 48000u, .channels = 2u, .run = true, .gain = 1.0f };
+    InitializeSRWLock(&a.mu);
+    a.ring = calloc(BLOOD_WIN_AUDIO_RING_FRAMES * 2u, sizeof(float)); assert(a.ring);
+    static WinShell f; InitializeSRWLock(&f.mu); InitializeSRWLock(&f.a11y_mu);
+    ui_shell_core_init(&f.core, false); f.headless = true; f.audio = &a; a.ctl = CreateEventW(NULL, FALSE, FALSE, NULL);
+    uint64_t h = ui_host_table_alloc(&g_shells, &f); assert(h != 0);
+
+    // 64 frames across the end of the ring come out in order, then silence.
+    a.head = a.tail = BLOOD_WIN_AUDIO_RING_FRAMES - 10u;
+    float in[128]; for (int i = 0; i < 128; i++) in[i] = (float)(i + 1);
+    assert(blood_win_audio_push(h, (const uint8_t *)in, sizeof(in)) == sizeof(in));
+    pad = 20u; memset(dev, 0x7f, sizeof(dev));
+    assert(win_audio_fill(&a, &o) && last_n == 80u && last_flags == 0u);
+    for (int i = 0; i < 128; i++) assert(dev[i] == in[i]);
+    for (int i = 128; i < 160; i++) assert(dev[i] == 0.0f);
+    assert(a.silent == 16u && a.delay == 84u && a.head == a.tail);
+
+    // A new level is reached within one packet, never in one step, and then stays.
+    for (int i = 0; i < 128; i++) in[i] = 1.0f;
+    assert(blood_win_audio_run(h, 1, 0.0f) == 1 && blood_win_audio_push(h, (const uint8_t *)in, sizeof(in)) == sizeof(in));
+    pad = 36u; assert(win_audio_fill(&a, &o) && last_n == 64u);
+    for (int i = 1; i < 64; i++) assert(dev[i * 2] < dev[i * 2 - 2] && dev[i * 2] == dev[i * 2 + 1]);
+    assert(dev[0] > 0.9f && dev[126] == 0.0f && a.silent == 16u);
+
+    // Empty, full, held and flushed buffers.
+    pad = 0u; assert(win_audio_fill(&a, &o) && last_flags == AUDCLNT_BUFFERFLAGS_SILENT && a.silent == 116u);
+    pad = 100u; last_n = 7u; assert(win_audio_fill(&a, &o) && last_n == 7u);
+    (void)blood_win_audio_push(h, (const uint8_t *)in, sizeof(in)); (void)blood_win_audio_run(h, 0, 1.0f);
+    pad = 0u; assert(win_audio_fill(&a, &o) && a.head - a.tail == 64u && a.silent == 116u);
+    (void)blood_win_audio_run(h, 1, 1.0f); assert(blood_win_audio_flush(h) == 1);
+    (void)blood_win_audio_push(h, (const uint8_t *)in, sizeof(in));
+    assert(win_audio_fill(&a, &o) && a.tail == 0u && a.head == 64u && a.silent == 0u);
+    puts("win_audio: ok"); return 0;
+}
+"##)?
+        let _ = run_cmd([
+            "clang.exe", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(), "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            c, "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/uia_win.c",
+            "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-o", exe.clone(),
+        ])?
+        let out = run_cmd([exe])?
+        assert out.stdout.contains("win_audio: ok")
     }
 }

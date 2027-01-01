@@ -352,6 +352,27 @@ uint32_t blood_win_set_window_icon(void *hwnd, const uint8_t *rgba, uint32_t w, 
 // Safe to call from any thread and before blood_ui_open (lazily resolves RegGetValueW from advapi32.dll).
 // Does not alter any window's explicit theme. Returns words written (0 when out_words is NULL or cap == 0).
 uint32_t blood_win_system_appearance(uint32_t *out_words, uint32_t cap);
+
+// Sound output, one WASAPI shared-mode stream per window (`ui.WinAudioHost`). Owner thread only.
+// Every call returns 0 on a bad host, a bad argument or a window without an open stream.
+#define BLOOD_WIN_AUDIO_RING_FRAMES 65536u
+// Words written by blood_win_audio_stats, in order: frames taken from the ring, frames of those
+// still in the device buffer, frames queued, frames of room, frames of silence played while
+// running dry, frames refused by a full ring, and the device's own mix rate and channel count
+// (both 0 while there is no device).
+#define BLOOD_WIN_AUDIO_STATS_WORDS 8u
+// Starts a stopped stream of interleaved float32 (`channels` 1..2, `rate` 8000..192000 Hz),
+// replacing any open one. Needs no device: one is opened when it runs, and looked for again
+// every second. Windows converts to the mix format.
+uint64_t blood_win_audio_open(uint64_t host, uint64_t rate, uint64_t channels);
+// Copies whole frames until the ring is full and returns the bytes taken; the rest is refused.
+uint64_t blood_win_audio_push(uint64_t host, const uint8_t *samples, uint64_t samples_len);
+// Runs or holds the stream at `gain` (0..1). Holding keeps every queued frame.
+uint64_t blood_win_audio_run(uint64_t host, uint64_t on, float gain);
+// Drops everything queued and sets the counters to 0.
+uint64_t blood_win_audio_flush(uint64_t host);
+uint64_t blood_win_audio_stats(uint64_t host, uint64_t *out, uint64_t out_len);
+uint64_t blood_win_audio_close(uint64_t host);
 // Converts a raw Win32 wheel delta (120 == WHEEL_DELTA per notch) to logical points using
 // SPI_GETWHEELSCROLLLINES / SPI_GETWHEELSCROLLCHARS (0 disables scrolling, UINT32_MAX /
 // WHEEL_PAGESCROLL scrolls page_pt clamped to [24, 16384] per notch, other values clamp to 1..100

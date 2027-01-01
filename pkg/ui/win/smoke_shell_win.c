@@ -3426,6 +3426,76 @@ static bool test_open_title_255(void) {
     return ok;
 }
 
+// Sound output: ring bookkeeping while held (needs no device), then a second of digital silence
+// through the real default device when this machine has one.
+static bool test_audio_stream(void) {
+    static uint8_t zeros[48000u * 8u];
+    const uint64_t cap = BLOOD_WIN_AUDIO_RING_FRAMES;
+    uint64_t st[BLOOD_WIN_AUDIO_STATS_WORDS] = { 0 };
+    uint64_t h = blood_ui_open(
+        64uLL, 64uLL, (const uint8_t *)"a", 1uLL, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON
+    );
+    bool args = h != 0uLL
+        && blood_win_audio_push(h, zeros, 8uLL) == 0uLL && blood_win_audio_run(h, 1uLL, 1.0f) == 0uLL
+        && blood_win_audio_flush(h) == 0uLL && blood_win_audio_stats(h, st, 8uLL) == 0uLL
+        && blood_win_audio_close(h) == 0uLL
+        && blood_win_audio_open(h, 7999uLL, 2uLL) == 0uLL && blood_win_audio_open(h, 48000uLL, 3uLL) == 0uLL
+        && blood_win_audio_open(h, 48000uLL, 0uLL) == 0uLL && blood_win_audio_open(0uLL, 48000uLL, 2uLL) == 0uLL
+        && blood_win_audio_open(h, 48000uLL, 2uLL) == 1uLL
+        && blood_win_audio_run(h, 2uLL, 1.0f) == 0uLL && blood_win_audio_run(h, 0uLL, 1.5f) == 0uLL
+        && blood_win_audio_run(h, 0uLL, NAN) == 0uLL && blood_win_audio_stats(h, st, 7uLL) == 0uLL
+        && blood_win_audio_push(h, NULL, 8uLL) == 0uLL;
+
+    // Held: whole frames only, a full ring refuses and counts, and nothing is taken.
+    bool ring = args && blood_win_audio_push(h, zeros, 23uLL) == 16uLL
+        && blood_win_audio_push(h, zeros, sizeof(zeros)) == sizeof(zeros)
+        && blood_win_audio_push(h, zeros, sizeof(zeros)) == (cap - 48002uLL) * 8uLL
+        && blood_win_audio_stats(h, st, 8uLL) == 1uLL
+        && st[0] == 0uLL && st[2] == cap && st[3] == 0uLL && st[4] == 0uLL && st[5] == 96002uLL - cap;
+    bool flush = ring && blood_win_audio_flush(h) == 1uLL && blood_win_audio_stats(h, st, 8uLL) == 1uLL
+        && st[0] == 0uLL && st[2] == 0uLL && st[3] == cap && st[5] == 0uLL;
+
+    // Running: the ring empties at the stream's own rate, and holding stops it.
+    int play = flush ? 0 : -1;
+    if (flush) {
+        (void)blood_win_audio_push(h, zeros, sizeof(zeros));
+        (void)blood_win_audio_run(h, 1uLL, 0.5f);
+        for (int i = 0; i < 300 && st[0] == 0uLL; i++) {
+            Sleep(10u);
+            (void)blood_win_audio_stats(h, st, 8uLL);
+        }
+        if (st[0] > 0uLL) {
+            uint64_t from = st[0];
+            uint64_t t0 = GetTickCount64();
+            Sleep(500u);
+            (void)blood_win_audio_stats(h, st, 8uLL);
+            double want = (double)(GetTickCount64() - t0) * 48.0, got = (double)(st[0] - from);
+            bool rate = fabs(got - want) < 48.0 * 60.0 && st[6] >= 8000uLL && st[7] >= 1uLL && st[1] > 0uLL;
+            (void)blood_win_audio_run(h, 0uLL, 0.5f);
+            Sleep(50u);
+            (void)blood_win_audio_stats(h, st, 8uLL);
+            uint64_t held = st[0];
+            Sleep(100u);
+            (void)blood_win_audio_stats(h, st, 8uLL);
+            bool hold = st[0] == held && st[4] == 0uLL;
+            (void)blood_win_audio_run(h, 1uLL, 0.5f);
+            Sleep(800u);
+            (void)blood_win_audio_stats(h, st, 8uLL);
+            bool dry = st[0] == 48000uLL && st[2] == 0uLL && st[4] > 0uLL;
+            play = rate && hold && dry ? 1 : -1;
+            if (play < 0) fprintf(stderr, "smoke_shell_win[audio]: rate=%d(%.0f of %.0f) hold=%d dry=%d\n", rate, got, want, hold, dry);
+        }
+    }
+    bool close_ok = args && blood_win_audio_close(h) == 1uLL && blood_win_audio_close(h) == 0uLL
+        && blood_win_audio_open(h, 44100uLL, 1uLL) == 1uLL && blood_win_audio_run(h, 1uLL, 0.0f) == 1uLL;
+    if (h) (void)blood_ui_close(h); // Takes the running stream with it.
+    bool ok = args && ring && flush && play >= 0 && close_ok;
+    printf("smoke_shell_win[audio]: args=%d ring=%d flush=%d play=%s close=%d mix=%lluHz/%lluch -> %s\n",
+           args, ring, flush, play > 0 ? "1" : play == 0 ? "skip" : "0", close_ok,
+           (unsigned long long)st[6], (unsigned long long)st[7], ok ? "ok" : "FAILED");
+    return ok;
+}
+
 #ifdef UI_WIN_TEST
 void ui_win_test_set_backdrop_override(int mode);
 void ui_win_test_force_no_dcomp(bool enable);
@@ -3810,6 +3880,7 @@ int main(int argc, char **argv) {
     ok &= test_shell_polish();
     ok &= test_open_title_255();
     ok &= test_dcomp_glass_and_theme();
+    ok &= test_audio_stream();
     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }

@@ -25,6 +25,8 @@
 #endif
 #include <windows.h>
 #include <objbase.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <math.h>
@@ -538,6 +540,9 @@ typedef struct WinCaptionFrame {
     uint32_t    cn;
 } WinCaptionFrame;
 
+typedef struct WinAudio WinAudio;
+static void win_audio_free(WinAudio *a);
+
 typedef struct WinShell {
     SRWLOCK           mu;
     // Serializes a11y readers/update/announce against adopt; lock order is always a11y_mu -> mu.
@@ -627,6 +632,7 @@ typedef struct WinShell {
     uint64_t          bound_swapchain_gen;
     UiGpu            *gpu;
     UiWinA11y        *a11y;
+    WinAudio         *audio;             // Sound output (owner thread only; see section 49)
     bool              com_init;
 
     // Animation, live --frames limit & headless script
@@ -3308,6 +3314,9 @@ static void destroy_shell(WinShell *s, bool save_png) {
         }
     }
 
+    win_audio_free(s->audio);
+    s->audio = NULL;
+
     if (s->hwnd) {
         for (size_t i = 0u; i < s->hotkeys_cap; i++) {
             if (s->hotkeys[i].used) {
@@ -3964,6 +3973,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
         return 0uLL;
     }
     if (ui_shell_core_live_active(&s->core)) return 0uLL;
+    win_audio_free(s->audio);
+    s->audio = NULL;
     for (size_t i = 0u; i < s->hotkeys_cap; i++) {
         if (s->hotkeys[i].used) {
             if (!s->headless && s->hwnd) (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
@@ -6182,6 +6193,318 @@ void blood_ui_wait(uint64_t wait_ms) {
         gw ? 1u : 0u, gw ? &gw : NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE
     );
     pump_win_messages();
+}
+
+// -----------------------------------------------------------------------------
+// Sound output (WASAPI shared mode; declared in ui_win.h)
+// -----------------------------------------------------------------------------
+// The caller pushes into a fixed ring and a render thread empties it into the device. That thread
+// owns every COM object, in its own MTA, so nothing crosses into the window's STA, and it never
+// calls back into Blood. ole32 is enough: the device enumerator resolves through the registry, and
+// the GUIDs are spelled out here (no mmdevapi.lib, uuid.lib or avrt.lib).
+static const GUID WIN_CLSID_MMDeviceEnumerator =
+    { 0xBCDE0395u, 0xE52Fu, 0x467Cu, { 0x8Eu, 0x3Du, 0xC4u, 0x57u, 0x92u, 0x91u, 0x69u, 0x2Eu } };
+static const GUID WIN_IID_IMMDeviceEnumerator =
+    { 0xA95664D2u, 0x9614u, 0x4F35u, { 0xA7u, 0x46u, 0xDEu, 0x8Du, 0xB6u, 0x36u, 0x17u, 0xE6u } };
+static const GUID WIN_IID_IAudioClient =
+    { 0x1CB9AD4Cu, 0xDBFAu, 0x4C32u, { 0xB1u, 0x78u, 0xC2u, 0xF5u, 0x68u, 0xA7u, 0x03u, 0xB2u } };
+static const GUID WIN_IID_IAudioRenderClient =
+    { 0xF294ACFCu, 0x3146u, 0x4483u, { 0xA7u, 0xBFu, 0xADu, 0xDCu, 0xA7u, 0xC2u, 0x60u, 0xE2u } };
+
+#define WIN_AUDIO_BUFFER_HNS 400000LL // 40 ms of device buffer
+#define WIN_AUDIO_RETRY_MS   1000u
+
+struct WinAudio {
+    SRWLOCK  mu;   // Guards everything below `channels`
+    HANDLE   thread;
+    HANDLE   ctl;  // Wakes the thread for run, flush and quit
+    float   *ring; // BLOOD_WIN_AUDIO_RING_FRAMES * channels samples
+    uint32_t rate;
+    uint32_t channels;
+    bool     run;
+    bool     flush;
+    bool     quit;
+    float    gain;
+    uint64_t head; // Frames pushed
+    uint64_t tail; // Frames taken
+    uint64_t silent;
+    uint64_t dropped;
+    uint32_t delay;
+    uint32_t mix_rate;
+    uint32_t mix_channels;
+};
+
+// The render thread's view of one device.
+typedef struct WinAudioOut {
+    IAudioClient       *client;
+    IAudioRenderClient *render;
+    HANDLE              ready; // Signaled by the device once per period
+    UINT32              cap;
+    bool                started;
+    float               gain;  // Where the last packet's ramp ended
+} WinAudioOut;
+
+static void win_audio_drop_device(WinAudio *a, WinAudioOut *o) {
+    if (o->render) IAudioRenderClient_Release(o->render);
+    if (o->client) {
+        if (o->started) (void)IAudioClient_Stop(o->client);
+        IAudioClient_Release(o->client);
+    }
+    o->render = NULL;
+    o->client = NULL;
+    o->started = false;
+    AcquireSRWLockExclusive(&a->mu);
+    a->delay = 0u;
+    a->mix_rate = 0u;
+    a->mix_channels = 0u;
+    ReleaseSRWLockExclusive(&a->mu);
+}
+
+// ponytail: stays on the device it opened until that one fails; follow a changed default with
+// IMMNotificationClient when that matters.
+static bool win_audio_open_device(WinAudio *a, WinAudioOut *o) {
+    IMMDeviceEnumerator *all = NULL;
+    IMMDevice *dev = NULL;
+    WAVEFORMATEX *mix = NULL;
+    HRESULT hr = CoCreateInstance(
+        &WIN_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &WIN_IID_IMMDeviceEnumerator, (void **)&all
+    );
+    if (SUCCEEDED(hr)) hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(all, eRender, eMultimedia, &dev);
+    if (SUCCEEDED(hr)) hr = IMMDevice_Activate(dev, &WIN_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&o->client);
+    if (SUCCEEDED(hr)) hr = IAudioClient_GetMixFormat(o->client, &mix);
+    WAVEFORMATEX want = {
+        .wFormatTag = WAVE_FORMAT_IEEE_FLOAT,
+        .nChannels = (WORD)a->channels,
+        .nSamplesPerSec = a->rate,
+        .nAvgBytesPerSec = a->rate * a->channels * 4u,
+        .nBlockAlign = (WORD)(a->channels * 4u),
+        .wBitsPerSample = 32u,
+    };
+    if (SUCCEEDED(hr)) {
+        hr = IAudioClient_Initialize(
+            o->client, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            WIN_AUDIO_BUFFER_HNS, 0, &want, NULL
+        );
+    }
+    if (SUCCEEDED(hr)) hr = IAudioClient_SetEventHandle(o->client, o->ready);
+    if (SUCCEEDED(hr)) hr = IAudioClient_GetBufferSize(o->client, &o->cap);
+    if (SUCCEEDED(hr)) hr = IAudioClient_GetService(o->client, &WIN_IID_IAudioRenderClient, (void **)&o->render);
+    if (SUCCEEDED(hr)) {
+        AcquireSRWLockExclusive(&a->mu);
+        a->mix_rate = mix->nSamplesPerSec;
+        a->mix_channels = mix->nChannels;
+        ReleaseSRWLockExclusive(&a->mu);
+    }
+    if (mix) CoTaskMemFree(mix);
+    if (dev) IMMDevice_Release(dev);
+    if (all) IMMDeviceEnumerator_Release(all);
+    if (FAILED(hr)) win_audio_drop_device(a, o);
+    return SUCCEEDED(hr);
+}
+
+// Tops the device buffer up from the ring, and with silence where the ring runs dry.
+static bool win_audio_fill(WinAudio *a, WinAudioOut *o) {
+    UINT32 pad = 0u;
+    if (FAILED(IAudioClient_GetCurrentPadding(o->client, &pad))) return false;
+    UINT32 n = pad < o->cap ? o->cap - pad : 0u;
+    if (n == 0u) return true;
+    BYTE *raw = NULL;
+    if (FAILED(IAudioRenderClient_GetBuffer(o->render, n, &raw))) return false;
+    float *out = (float *)(void *)raw;
+    UINT32 got = 0u;
+    AcquireSRWLockExclusive(&a->mu);
+    if (a->run && !a->flush) {
+        uint64_t queued = a->head - a->tail;
+        got = queued < n ? (UINT32)queued : n;
+        // One packet long, so a new level does not click.
+        float step = got ? (a->gain - o->gain) / (float)got : 0.0f;
+        for (UINT32 i = 0u; i < got; i++) {
+            const float *in = a->ring + ((a->tail + i) % BLOOD_WIN_AUDIO_RING_FRAMES) * a->channels;
+            float g = i + 1u == got ? a->gain : o->gain + step * (float)(i + 1u);
+            for (uint32_t c = 0u; c < a->channels; c++) *out++ = in[c] * g;
+        }
+        if (got) o->gain = a->gain;
+        a->tail += got;
+        a->silent += n - got;
+        a->delay = pad + got;
+    }
+    ReleaseSRWLockExclusive(&a->mu);
+    memset(out, 0, (size_t)(n - got) * a->channels * sizeof(float));
+    return SUCCEEDED(IAudioRenderClient_ReleaseBuffer(o->render, n, got ? 0u : AUDCLNT_BUFFERFLAGS_SILENT));
+}
+
+static DWORD WINAPI win_audio_thread(void *arg) {
+    WinAudio *a = arg;
+    bool com = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED));
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    WinAudioOut o = { .ready = CreateEventW(NULL, FALSE, FALSE, NULL), .gain = 1.0f };
+    for (;;) {
+        AcquireSRWLockExclusive(&a->mu);
+        bool quit = a->quit || !com || !o.ready, run = a->run, flush = a->flush;
+        ReleaseSRWLockExclusive(&a->mu);
+        if (quit) break;
+        if (o.started && (flush || !run)) {
+            (void)IAudioClient_Stop(o.client);
+            o.started = false;
+        }
+        if (flush) {
+            if (o.client) (void)IAudioClient_Reset(o.client);
+            AcquireSRWLockExclusive(&a->mu);
+            a->flush = false;
+            a->delay = 0u;
+            ReleaseSRWLockExclusive(&a->mu);
+        }
+        if (!run) {
+            (void)WaitForSingleObject(a->ctl, INFINITE);
+            continue;
+        }
+        bool ok = o.client || win_audio_open_device(a, &o);
+        if (!ok) {
+            (void)WaitForSingleObject(a->ctl, WIN_AUDIO_RETRY_MS);
+            continue;
+        }
+        ok = win_audio_fill(a, &o);
+        if (ok && !o.started) {
+            ok = SUCCEEDED(IAudioClient_Start(o.client));
+            o.started = ok;
+        }
+        if (!ok) {
+            // Unplugged, or its format changed: the default device may be another one now.
+            win_audio_drop_device(a, &o);
+            (void)WaitForSingleObject(a->ctl, 100u);
+            continue;
+        }
+        HANDLE wake[2] = { a->ctl, o.ready };
+        (void)WaitForMultipleObjects(2u, wake, FALSE, WIN_AUDIO_RETRY_MS);
+    }
+    win_audio_drop_device(a, &o);
+    if (o.ready) CloseHandle(o.ready);
+    if (com) CoUninitialize();
+    return 0u;
+}
+
+static void win_audio_free(WinAudio *a) {
+    if (!a) return;
+    if (a->thread) {
+        AcquireSRWLockExclusive(&a->mu);
+        a->quit = true;
+        ReleaseSRWLockExclusive(&a->mu);
+        (void)SetEvent(a->ctl);
+        (void)WaitForSingleObject(a->thread, INFINITE);
+        CloseHandle(a->thread);
+    }
+    if (a->ctl) CloseHandle(a->ctl);
+    free(a->ring);
+    free(a);
+}
+
+static WinAudio *win_audio_of(WinShell *s) {
+    if (!s || ui_win_wrong_owner_thread(s->headless, (uint32_t)s->owner_tid, (uint32_t)GetCurrentThreadId())) return NULL;
+    return s->audio;
+}
+
+// 49. blood_win_audio_open
+uint64_t blood_win_audio_open(uint64_t host, uint64_t rate, uint64_t channels) {
+    BORROW_SHELL(s, host);
+    if (!s || rate < 8000uLL || rate > 192000uLL || channels < 1uLL || channels > 2uLL) return 0uLL;
+    if (ui_win_wrong_owner_thread(s->headless, (uint32_t)s->owner_tid, (uint32_t)GetCurrentThreadId())) return 0uLL;
+    win_audio_free(s->audio);
+    s->audio = NULL;
+    WinAudio *a = calloc(1u, sizeof(WinAudio));
+    if (!a) return 0uLL;
+    InitializeSRWLock(&a->mu);
+    a->rate = (uint32_t)rate;
+    a->channels = (uint32_t)channels;
+    a->gain = 1.0f;
+    a->ring = malloc((size_t)BLOOD_WIN_AUDIO_RING_FRAMES * a->channels * sizeof(float));
+    a->ctl = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (a->ring && a->ctl) a->thread = CreateThread(NULL, 0u, win_audio_thread, a, 0u, NULL);
+    if (!a->thread) {
+        win_audio_free(a);
+        return 0uLL;
+    }
+    s->audio = a;
+    return 1uLL;
+}
+
+// 50. blood_win_audio_push
+uint64_t blood_win_audio_push(uint64_t host, const uint8_t *samples, uint64_t samples_len) {
+    BORROW_SHELL(s, host);
+    WinAudio *a = win_audio_of(s);
+    if (!a || !samples) return 0uLL;
+    size_t frame = a->channels * sizeof(float);
+    uint64_t n = samples_len / frame;
+    AcquireSRWLockExclusive(&a->mu);
+    uint64_t room = BLOOD_WIN_AUDIO_RING_FRAMES - (a->head - a->tail);
+    uint64_t take = n < room ? n : room;
+    uint64_t at = a->head % BLOOD_WIN_AUDIO_RING_FRAMES;
+    uint64_t first = BLOOD_WIN_AUDIO_RING_FRAMES - at;
+    if (first > take) first = take;
+    memcpy(a->ring + at * a->channels, samples, (size_t)first * frame);
+    memcpy(a->ring, samples + first * frame, (size_t)(take - first) * frame);
+    a->head += take;
+    a->dropped += n - take;
+    ReleaseSRWLockExclusive(&a->mu);
+    return take * frame;
+}
+
+// 51. blood_win_audio_run
+uint64_t blood_win_audio_run(uint64_t host, uint64_t on, float gain) {
+    BORROW_SHELL(s, host);
+    WinAudio *a = win_audio_of(s);
+    if (!a || on > 1uLL || !(gain >= 0.0f && gain <= 1.0f)) return 0uLL;
+    AcquireSRWLockExclusive(&a->mu);
+    bool wake = a->run != (on != 0uLL);
+    a->run = on != 0uLL;
+    a->gain = gain;
+    ReleaseSRWLockExclusive(&a->mu);
+    if (wake) (void)SetEvent(a->ctl);
+    return 1uLL;
+}
+
+// 52. blood_win_audio_flush
+uint64_t blood_win_audio_flush(uint64_t host) {
+    BORROW_SHELL(s, host);
+    WinAudio *a = win_audio_of(s);
+    if (!a) return 0uLL;
+    AcquireSRWLockExclusive(&a->mu);
+    a->head = a->tail = 0uLL;
+    a->silent = a->dropped = 0uLL;
+    a->delay = 0u;
+    a->flush = true;
+    ReleaseSRWLockExclusive(&a->mu);
+    (void)SetEvent(a->ctl);
+    return 1uLL;
+}
+
+// 53. blood_win_audio_stats
+uint64_t blood_win_audio_stats(uint64_t host, uint64_t *out, uint64_t out_len) {
+    BORROW_SHELL(s, host);
+    WinAudio *a = win_audio_of(s);
+    if (!a || !out || out_len < BLOOD_WIN_AUDIO_STATS_WORDS) return 0uLL;
+    AcquireSRWLockShared(&a->mu);
+    uint64_t queued = a->head - a->tail;
+    out[0] = a->tail;
+    out[1] = a->delay;
+    out[2] = queued;
+    out[3] = BLOOD_WIN_AUDIO_RING_FRAMES - queued;
+    out[4] = a->silent;
+    out[5] = a->dropped;
+    out[6] = a->mix_rate;
+    out[7] = a->mix_channels;
+    ReleaseSRWLockShared(&a->mu);
+    return 1uLL;
+}
+
+// 54. blood_win_audio_close
+uint64_t blood_win_audio_close(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!win_audio_of(s)) return 0uLL;
+    win_audio_free(s->audio);
+    s->audio = NULL;
+    return 1uLL;
 }
 
 // Native DirectWrite caret map for LTR lines; returns 0 on RTL/bidi or over-cap

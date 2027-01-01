@@ -636,6 +636,20 @@ test "Window.bind_external links and returns false when closed or off Darwin" {
     }
 }
 
+test "Window.audio_* links and refuses when closed, unopened or off Windows" {
+    provide { ui.WindowHost, ui.WinAudioHost } {
+        let sh = ui.Window.headless_with(.Dark, .Headless {}, ui.Capabilities.none())
+        // Closed, then a handle no host knows.
+        for handle in [0u64, 42u64] {
+            sh.core.handle = handle
+            assert !sh.audio_open(48000, 2) && !sh.audio_run(true, 1.0) && !sh.audio_flush()
+            assert sh.audio_push(b"\0\0\0\0\0\0\0\0") == 0 && sh.audio_stats() is .None && !sh.audio_close()
+        }
+        sh.core.handle = 0
+        sh.close()
+    }
+}
+
 @derive(Copy)
 priv struct PoolTestApp {}
 
