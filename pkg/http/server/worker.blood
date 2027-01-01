@@ -205,7 +205,7 @@ priv fn worker_zeroize_response(mut res: Response) {
     std.text.zeroize(mut res.headers)
     let body: Body = std.mem.replace<Body>(mut res.body, Body.Empty)
     match move body {
-        Body.Empty | Body.SizedEmpty(_) => (),
+        Body.Empty | Body.SizedEmpty(_) | Body.File { .. } => (),
         Body.Text(text) => std.text.zeroize(mut text),
         Body.Bytes(bytes) => std.crypto.Wipe.wipe_in_place(mut bytes),
     }
@@ -215,7 +215,7 @@ priv fn worker_zeroize_response(mut res: Response) {
 priv fn worker_zeroize_outcome(move out: Outcome) {
     match move out {
         Outcome.Reply(res) => worker_zeroize_response(mut res),
-        Outcome.Pull { head, flight: _ } => client_headers_zeroize(mut head.headers),
+        Outcome.Pull { head, .. } => client_headers_zeroize(mut head.headers),
         Outcome.Sse { head, config: _, flight: _ } => client_headers_zeroize(mut head.headers),
         Outcome.Pipe { upstream, flight: _ } => client_request_zeroize(mut upstream),
         Outcome.Upgrade { head, flight: _ } => client_headers_zeroize(mut head.headers),

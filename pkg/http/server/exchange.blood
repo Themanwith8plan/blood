@@ -160,7 +160,8 @@ pub enum Outcome {
     /// Streaming response driven by subsequent [[Exchange.pull]] calls for `flight` (chunked with
     /// `Connection: close` on HTTP/1.1 and close-delimited on HTTP/1.0 so truncated streams cannot
     /// desynchronize keep-alive framing).
-    Pull { head: ResponseHead, flight: FlightId = FlightId {} },
+    /// Set length for raw fixed-length delivery. Overruns and early Done abort the stream.
+    Pull { head: ResponseHead, flight: FlightId = FlightId {}, length: Option<u64> = .None },
     /// Live Server-Sent Events stream using `head` and `config`. Note that
     /// [[SseWriter.from_response]] normalizes `Content-Type`, `Cache-Control`, `X-Accel-Buffering`,
     /// and `Connection` after `on_send`; bodyless/interim statuses (`1xx`, `204`, `205`, `304`)
@@ -275,7 +276,8 @@ pub fn compile_exchange() -> Router needs { Exchange } fails { RouteConflict } {
     b.compile()?
 }
 
-priv fn exchange_extract_head(res: Response) -> ResponseHead {
+/// Extract the validated response head for an Exchange streaming outcome.
+pub fn exchange_extract_head(res: Response) -> ResponseHead {
     let headers: ClientHeaders = ClientHeaders.new()
     if res.content_type.len() > 0u64 {
         // Invalid handler-supplied headers are intentionally dropped rather than aborting extraction.
@@ -486,6 +488,7 @@ priv fn exchange_write_sse_head(
 /// Like [[exchange_write_sse_head]] for an [[Outcome.Pull]] `head`, leaving `tx` ready for frames from
 /// [[exchange_pull_chunks]]: chunked on HTTP/1.1 and close-delimited on HTTP/1.0.
 priv fn exchange_write_pull_head(
+    length: Option<u64>,
     meta: RequestMeta,
     move head: ResponseHead,
     date: [u8],
@@ -497,11 +500,18 @@ priv fn exchange_write_pull_head(
     if has_representation(status) {
         let rw: ResponseWriter = http.begin_response_minor(mut tx, status, date, minor)
         let _ = exchange_push_head_bytes(mut tx, head.headers, false, false)
-        if minor >= 1u8 {
-            tx.push_str("Connection: close\r\n")
+        if length is .Some(n) {
+            tx.push_str("Connection: close\r\nContent-Length: ")
+            tx.push_u64(n)
+            tx.push_str("\r\n")
+            http.finish_headers(mut tx, move rw)
+        } else {
+            if minor >= 1u8 {
+                tx.push_str("Connection: close\r\n")
+            }
+            let cw: ChunkWriter = http.begin_chunks(mut tx, move rw)
+            abort_chunks(move cw)
         }
-        let cw: ChunkWriter = http.begin_chunks(mut tx, move rw)
-        abort_chunks(move cw)
     } else {
         exchange_write_bodyless_head(mut tx, status, date, minor, head.headers, .Close)
     }
@@ -530,7 +540,17 @@ priv fn exchange_pull_stream_config() -> SseConfig {
     }
 }
 
+priv fn checked_pull(meta: RequestMeta, flight: FlightId, mut remaining: Option<u64>, mut chunk: std.bytes.Bytes) -> PullStep needs { Exchange } {
+    let step = Exchange.pull(meta, flight, mut chunk)
+    if remaining is .Some(left) {
+        if chunk.len() > left || (step is .Done && chunk.len() != left) { return .Abort }
+        remaining = .Some(left - chunk.len())
+    }
+    step
+}
+
 priv struct ActivePull {
+    priv remaining: Option<u64> = .None,
     priv id: ConnId,
     priv meta: RequestMeta,
     priv flight: FlightId,
@@ -793,11 +813,12 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                 })
                 StreamAction.UpgradeDetach
             },
-            Outcome.Pull { head, flight } => {
-                let status: u16 = exchange_write_pull_head(meta, move head, date, minor, mut tx)
+            Outcome.Pull { head, flight, length } => {
+                let status: u16 = exchange_write_pull_head(length, meta, move head, date, minor, mut tx)
                 let close_reason: StreamCloseReason = StreamCloseReason.Closed
                 if !head_only && has_representation(status) {
-                    let chunked: bool = minor >= 1u8
+                    let remaining = length
+                    let chunked: bool = minor >= 1u8 && length is .None
                     let cw: ChunkWriter = exchange_pull_chunks(chunked)
                     let is_live: bool = id != NO_CONN_ID
                     let start_tx: u64 = tx.len()
@@ -810,7 +831,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                     let empty_pulls: u64 = 0u64
                     for _step in 0u64..EXCHANGE_MAX_SYNC_PULLS {
                         chunk.clear()
-                        match Exchange.pull(meta, flight, mut chunk) {
+                        match checked_pull(meta, flight, mut remaining, mut chunk) {
                             PullStep.More => {
                                 if chunk.len() > 0u64 {
                                     empty_pulls = 0u64
@@ -861,7 +882,7 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
                         let raw_id: u64 = id.raw()
                         std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
                             let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                            let _ = st.pulls.put(raw_id, ActivePull { id, meta, flight, chunked, empty_pulls, just_waited: hit_wait })
+                            let _ = st.pulls.put(raw_id, ActivePull { id, meta, flight, chunked, remaining, empty_pulls, just_waited: hit_wait })
                         })
                         return StreamAction.StartSse { config: exchange_pull_stream_config() }
                     } else {
@@ -1105,12 +1126,12 @@ priv fn pump_exchange_pulls_with(
             if p.just_waited {
                 clear_ids.push(p.id.raw())
             } else {
-                out.push(ActivePull { id: p.id, meta: p.meta, flight: p.flight, chunked: p.chunked, empty_pulls: p.empty_pulls, just_waited: false })
+                out.push(ActivePull { id: p.id, meta: p.meta, flight: p.flight, chunked: p.chunked, remaining: p.remaining, empty_pulls: p.empty_pulls, just_waited: false })
             }
         }
         for cid in clear_ids {
             if st.pulls.remove(cid) is .Some(prev) {
-                let _ = st.pulls.put(cid, ActivePull { id: prev.id, meta: prev.meta, flight: prev.flight, chunked: prev.chunked, empty_pulls: prev.empty_pulls, just_waited: false })
+                let _ = st.pulls.put(cid, ActivePull { id: prev.id, meta: prev.meta, flight: prev.flight, chunked: prev.chunked, remaining: prev.remaining, empty_pulls: prev.empty_pulls, just_waited: false })
             }
         }
         out
@@ -1140,10 +1161,11 @@ priv fn pump_exchange_pulls_with(
         let stopped: bool = false
         let removed: bool = false
         let async_pending: bool = false
+        let remaining = act.remaining
         let empty_pulls: u64 = act.empty_pulls
         for _step in 0u64..EXCHANGE_PULL_TURN_STEPS {
             chunk.clear()
-            match Exchange.pull(act.meta, act.flight, mut chunk) {
+            match checked_pull(act.meta, act.flight, mut remaining, mut chunk) {
                 .More => {
                     if chunk.len() > 0u64 {
                         empty_pulls = 0u64
@@ -1220,10 +1242,10 @@ priv fn pump_exchange_pulls_with(
                 }
             }
         }
-        if !removed && empty_pulls != act.empty_pulls {
+        if !removed && (empty_pulls != act.empty_pulls || remaining != act.remaining) {
             std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
                 if st.pulls.remove(raw_id) is .Some(prev) {
-                    let _ = st.pulls.put(raw_id, ActivePull { id: prev.id, meta: prev.meta, flight: prev.flight, chunked: prev.chunked, empty_pulls, just_waited: prev.just_waited })
+                    let _ = st.pulls.put(raw_id, ActivePull { id: prev.id, meta: prev.meta, flight: prev.flight, chunked: prev.chunked, remaining, empty_pulls, just_waited: prev.just_waited })
                 }
             })
         }
@@ -1371,19 +1393,19 @@ priv fn exchange_apply_worker_outcome(
             }
             false
         }
-        .Pull { head, flight } => {
+        .Pull { head, flight, length } => {
             buf.clear()
-            let status: u16 = exchange_write_pull_head(meta, move head, now.date, act.minor, mut buf)
+            let status: u16 = exchange_write_pull_head(length, meta, move head, now.date, act.minor, mut buf)
             if exchange_finish_worker_head(act, status, buf.view_of(), host) { return false }
             if !expect_stream_flag(host(.UpdateConfig { id: conn, config: exchange_pull_stream_config(), role: .Pull }, b"")) { return false }
             match expect_stream_push(host(.PushHead { id: conn, finish: .Open }, buf.view_of())) {
                 .Sent | .Queued => ()
                 .Overflow | .Stale | .Closed => return false
             }
-            let chunked: bool = act.minor >= 1u8
+            let chunked: bool = act.minor >= 1u8 && length is .None
             std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
                 let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                let _ = st.pulls.put(raw_id, ActivePull { id: conn, meta, flight, chunked })
+                let _ = st.pulls.put(raw_id, ActivePull { id: conn, meta, flight, chunked, remaining: length })
             })
             // Pulls are pumped before workers, so poll again at once for the first chunk.
             true

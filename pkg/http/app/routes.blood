@@ -53,6 +53,9 @@ pub enum Body {
     Text(str),
     Bytes(Vec<u8>),
     SizedEmpty(u64),
+    /// Deferred slice for an Exchange adapter to open and deliver as a fixed-length Pull.
+    /// Buffered serializers have no filesystem access and reject a nonempty slice.
+    File { path: str, offset: u64, len: u64 },
 }
 
 /// Byte length of `b` (for `SizedEmpty(n)`, the declared byte length `n`, even though
@@ -63,6 +66,7 @@ pub fn Body.len(b: Body) -> u64 {
         .Text(s) => s.len(),
         .Bytes(v) => v.len(),
         .SizedEmpty(n) => n,
+        .File { len, .. } => len,
     }
 }
 
@@ -74,7 +78,7 @@ pub fn Body.is_empty(b: Body) -> bool {
 /// Borrows `b`'s buffered bytes without allocating or encoding (`b""` for `SizedEmpty`).
 pub fn Body.as_bytes(b: Body) -> [u8] {
     match b {
-        .Empty | .SizedEmpty(_) => b"",
+        .Empty | .SizedEmpty(_) | .File { .. } => b"",
         .Text(s) => { let bytes: [u8] = s; bytes },
         .Bytes(v) => v.view_of(),
     }
@@ -1216,6 +1220,7 @@ priv fn write_response_conn(mut tx: std.bytes.Bytes, move a: Response, date: [u8
     let has_repr: bool = has_representation(status)
     let mismatch: bool = send_body && has_repr && (match payload {
         .SizedEmpty(n) => n > 0u64,
+        .File { len, .. } => len > 0u64,
         _ => false,
     })
     if mismatch {
